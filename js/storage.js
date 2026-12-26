@@ -160,11 +160,48 @@ export function normalizeBuildingInfo(raw, fallbackMeta) {
   };
 }
 
+export const DRAWING_ROLES = {
+  base_plan: {
+    id: 'base_plan',
+    short: '기반 도면',
+    label: '기반 도면 (건축·바탕)',
+    badgeClass: 'badge-role-base',
+    desc: '장비 핀·사진을 얹어 현행화할 바탕 건축 평면도·배경 도면'
+  },
+  mech_original: {
+    id: 'mech_original',
+    short: '설비 원도면',
+    label: '설비 원도면 (검토용)',
+    badgeClass: 'badge-role-orig',
+    desc: '장비 제원·위치 추출 및 현장 대조용 기존 기계설비 도면'
+  },
+  as_built: {
+    id: 'as_built',
+    short: '실측 현황도',
+    label: '실측 현황 도면',
+    badgeClass: 'badge-role-live',
+    desc: '현장 실측과 사진으로 최신화·확인 완료된 실무자 현황 도면'
+  }
+};
+
+export function inferFallbackDrawingRole(raw) {
+  if (!raw || typeof raw !== 'object') return 'as_built';
+  if (raw.drawingRole && DRAWING_ROLES[raw.drawingRole]) return raw.drawingRole;
+  const typeText = `${raw.drawingType || ''} ${raw.title || ''} ${raw.sourceFileName || ''}`;
+  if (/건축\s*평면|기반\s*도면|바탕\s*도면|\bA[-_ ]?\d{2,4}/i.test(typeText)) return 'base_plan';
+  const pins = Array.isArray(raw.pins) ? raw.pins : [];
+  if (pins.length === 0 && raw.baseImageUrl) return 'base_plan';
+  if (pins.length > 0 && pins.some(p => p.verified)) return 'as_built';
+  if (raw.sourceFileName) return 'mech_original';
+  return 'as_built';
+}
+
 export function normalizeDrawingObj(raw) {
   if (!raw || typeof raw !== 'object' || !raw.id) return null;
   const clamp = (v, min, max) => Math.max(min, Math.min(max, Number(v) || 0));
   return {
     id: String(raw.id),
+    drawingRole: inferFallbackDrawingRole(raw),
     drawingNo: String(raw.drawingNo || '').trim(),
     title: String(raw.title || '기계설비 현황 도면').trim(),
     floor: String(raw.floor || 'B1').trim(),
@@ -245,6 +282,7 @@ export function createSeedDrawings() {
   return [
     {
       id: 'drw_seed_b1',
+      drawingRole: 'as_built',
       title: 'B1 기계실·열원실 현황 도면 (예시)',
       floor: 'B1',
       drawingType: '평면도',

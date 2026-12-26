@@ -1,6 +1,6 @@
 import { STATUTORY_GROUPS, CAT_LABEL } from './constants.js';
 import { dateISO, escapeHtml, readDocumentOrImageFile } from './utils.js';
-import { loadGeminiConfig, ensureBuildingInSite } from './storage.js';
+import { loadGeminiConfig, ensureBuildingInSite, DRAWING_ROLES } from './storage.js';
 import { analyzeDrawingWithGemini } from './gemini-ocr.js';
 import {
   isCadFileName,
@@ -12,7 +12,7 @@ import {
   inferDrawingMetadata
 } from './cad-parser.js';
 
-const DRAWING_TYPES = ['장비일람표', '평면도', '계통도', '배관·덕트도', '상세도', '표지·범례·기타'];
+const DRAWING_TYPES = ['건축 평면도', '장비일람표', '평면도', '계통도', '배관·덕트도', '상세도', '표지·범례·기타'];
 const SYSTEM_DOMAINS = ['열원·냉난방', '공조·환기', '급수·급탕·위생', '오·배수', '자동제어', '종합', '기타'];
 
 const TYPE_PRIORITY = {
@@ -231,6 +231,7 @@ export class DrawingBatchController {
     this.candSheetFilter = 'ALL';
     this.cadLayersExpanded = false;
     this.lastMergedCount = 0;
+    this.uploadRole = 'auto'; // 'auto' | 'base_plan' | 'mech_original' | 'as_built'
   }
 
   getQueueCount() {
@@ -270,12 +271,13 @@ export class DrawingBatchController {
     item.drawingNo = (res.drawingNo || item.drawingNo || '').trim();
     item.autoTitle = (res.drawingTitle || item.autoTitle || item.fileName.replace(/\.[^.]+$/, '')).trim();
     item.autoFloor = (res.floor || item.autoFloor || 'B1').trim();
-    item.autoCategory = validType;
+    item.autoCategory = item.drawingRole === 'base_plan' ? '건축 평면도' : validType;
     item.autoSystem = validDomain;
-    item.relevance = rel;
-    item.includeMap = rel !== 'skip' && validType !== '표지·범례·기타' && validType !== '장비일람표';
+    item.relevance = item.drawingRole === 'base_plan' ? 'high' : rel;
+    item.includeMap = item.drawingRole === 'base_plan' || item.drawingRole === 'as_built' || (rel !== 'skip' && validType !== '표지·범례·기타' && validType !== '장비일람표');
 
-    item.candidates = (res.equipments || []).map((eq, i) => ({
+    const rawEquips = item.drawingRole === 'base_plan' ? [] : (res.equipments || []);
+    item.candidates = rawEquips.map((eq, i) => ({
       ...eq,
       _cid: `cid_${item.uid}_${i}_${Math.random().toString(36).slice(2, 6)}`,
       _sourceUid: item.uid,
@@ -292,7 +294,9 @@ export class DrawingBatchController {
     }));
 
     item.status = 'done';
-    item.statusMsg = `${sourceLabel} · [${validType}/${validDomain}] 장비 ${item.candidates.length}건`;
+    item.statusMsg = item.drawingRole === 'base_plan'
+      ? `${sourceLabel} · [기반 도면] 구역 ${(res.rooms || []).length}개 인식 (장비 추출 생략)`
+      : `${sourceLabel} · [${validType}/${validDomain}] 장비 ${item.candidates.length}건`;
   }
 
   async addFilesToQueue(fileList) {
@@ -308,6 +312,8 @@ export class DrawingBatchController {
       const file = files[i];
       const ext = (file.name.split('.').pop() || '').toLowerCase();
       const meta = inferDrawingMetadata(file.name);
+      const chosenRole = this.uploadRole === 'auto' ? (meta.drawingRole || 'mech_original') : this.uploadRole;
+      const isBasePlan = chosenRole === 'base_plan';
       const item = {
         uid: `dq_${Date.now()}_${i}_${Math.random().toString(36).slice(2, 6)}`,
         fileName: file.name,
@@ -323,10 +329,11 @@ export class DrawingBatchController {
         drawingNo: meta.drawingNo,
         autoTitle: meta.drawingTitle,
         autoFloor: meta.floor,
-        autoCategory: meta.drawingType,
-        autoSystem: meta.systemDomain,
-        relevance: meta.relevance,
-        includeMap: meta.relevance !== 'skip' && meta.drawingType !== '장비일람표' && meta.drawingType !== '표지·범례·기타',
+        autoCategory: isBasePlan ? '건축 평면도' : meta.drawingType,
+        drawingRole: chosenRole,
+        autoSystem: isBasePlan ? '종합' : meta.systemDomain,
+        relevance: isBasePlan ? 'high' : meta.relevance,
+        includeMap: isBasePlan || chosenRole === 'as_built' || (meta.relevance !== 'skip' && meta.drawingType !== '장비일람표' && meta.drawingType !== '표지·범례·기타'),
         analysis: null,
         candidates: []
       };
@@ -345,22 +352,29 @@ export class DrawingBatchController {
           item.cadEnabledLayers = new Set(parsed.defaultEnabledLayers);
           this.refreshItemCadRender(item);
 
-          // CAD 내부 문자로 사전 분류 정교화
+          // CAD 내부 문자로 사전 분류 정교화 (사용자가 명시적으로 역할을 고른 경우 유지)
           const cadHint = parsed.texts.slice(0, 80).map(t => t.text).join(' ');
           const refined = inferDrawingMetadata(file.name, cadHint);
           item.drawingNo = refined.drawingNo || item.drawingNo;
           item.autoFloor = refined.floor;
-          item.autoCategory = refined.drawingType;
-          item.autoSystem = refined.systemDomain;
-          item.relevance = refined.relevance;
-          item.includeMap = refined.relevance !== 'skip' && refined.drawingType !== '장비일람표' && refined.drawingType !== '표지·범례·기타';
+          if (this.uploadRole === 'auto') {
+            item.drawingRole = refined.drawingRole || item.drawingRole;
+            item.autoCategory = item.drawingRole === 'base_plan' ? '건축 평면도' : refined.drawingType;
+            item.autoSystem = refined.systemDomain;
+            item.relevance = item.drawingRole === 'base_plan' ? 'high' : refined.relevance;
+            item.includeMap = item.drawingRole === 'base_plan' || item.drawingRole === 'as_built' || (refined.relevance !== 'skip' && refined.drawingType !== '장비일람표' && refined.drawingType !== '표지·범례·기타');
+          }
 
           item.status = 'ready';
-          item.statusMsg = `${parsed.dwgVersion} · 레이어 ${parsed.layers.length}개 · 문자 ${parsed.stats.totalTexts}건 (분석 대기)`;
+          item.statusMsg = item.drawingRole === 'base_plan'
+            ? `${parsed.dwgVersion} · 레이어 ${parsed.layers.length}개 · 기반 도면으로 바로 등록 가능`
+            : `${parsed.dwgVersion} · 레이어 ${parsed.layers.length}개 · 문자 ${parsed.stats.totalTexts}건 (분석 대기)`;
         } else {
           item.drawingFile = await readDocumentOrImageFile(file, 1600, 0.8);
           item.status = 'ready';
-          item.statusMsg = `${item.ext.toUpperCase()} 준비 완료 · AI 분류·인식 대기`;
+          item.statusMsg = item.drawingRole === 'base_plan'
+            ? `${item.ext.toUpperCase()} 기반 도면 준비 완료 · 장비 추출 없이 바로 바탕 도면으로 등록 가능`
+            : `${item.ext.toUpperCase()} 준비 완료 · AI 분류·인식 대기`;
         }
         added++;
       } catch (err) {
@@ -634,7 +648,7 @@ export class DrawingBatchController {
           cat: cidToEquipCat.get(c._cid) || cidToEquipCat.get(c._mergedMasterCid) || c.cat,
           x: Math.max(4, Math.min(96, Number(c.x) || (18 + (pIdx % 4) * 20))),
           y: Math.max(6, Math.min(94, Number(c.y) || (24 + Math.floor(pIdx / 4) * 22))),
-          verified: false,
+          verified: item.drawingRole === 'as_built',
           note: c.note || `도면 기호 ${c.drawingTag || '-'} (현장 위치 확인 필요)`
         });
       });
@@ -649,12 +663,19 @@ export class DrawingBatchController {
           cadLayerImages = split.layers;
         } catch (_) {}
       }
+      const roleId = (item.drawingRole && DRAWING_ROLES[item.drawingRole]) ? item.drawingRole : 'mech_original';
+      const defaultSummary = roleId === 'base_plan'
+        ? '기반 도면(건축 평면도)으로 등록됨 · 장비 핀과 현장 사진을 배치한 뒤 실측 현황 도면으로 전환하세요.'
+        : (roleId === 'as_built'
+          ? '현장 기준 실측 현황 도면으로 등록됨 · 현장 사진 및 변경 이력을 이어서 관리하세요.'
+          : '설비 원도면 분석으로 생성됨 · 현장 실측 및 사진 대조 후 실측 현황 도면으로 전환하세요.');
       const newDrw = {
         id: `drw_${Date.now()}_${dIdx}`,
+        drawingRole: roleId,
         drawingNo: item.drawingNo || '',
         title: item.autoTitle || item.fileName.replace(/\.[^.]+$/, ''),
         floor: item.autoFloor || 'B1',
-        drawingType: item.autoCategory || '평면도',
+        drawingType: item.autoCategory || (roleId === 'base_plan' ? '건축 평면도' : '평면도'),
         systemDomain: item.autoSystem || '종합',
         sourceFileName: item.fileName || '',
         baseImageUrl,
@@ -672,8 +693,8 @@ export class DrawingBatchController {
           dims: true,
           grid: true
         },
-        viewMode: baseImageUrl ? (rooms.length ? 'hybrid' : 'original') : 'reconstructed',
-        summary: analysis.summary || '일괄 도면 분류·분석으로 생성됨 · 핀 이동 및 현장 사진 첨부로 업데이트하세요.',
+        viewMode: baseImageUrl ? (roleId === 'base_plan' && !rooms.length ? 'original' : (rooms.length ? 'hybrid' : 'original')) : 'reconstructed',
+        summary: analysis.summary || defaultSummary,
         rooms,
         pipes,
         pins,
@@ -723,17 +744,39 @@ export class DrawingBatchController {
       ? Math.round((this.progress.done / this.progress.total) * 100)
       : 0;
 
+    const uploadRoleOptions = [
+      { id: 'auto', label: '자동 판별', desc: '파일명·도면번호(A-101 등)로 건축 기반 도면과 기계설비 원도면을 자동 구분합니다.' },
+      { id: 'base_plan', label: '기반 도면 (건축 평면도)', desc: '장비 추출 없이 깔끔한 바탕 도면으로 바로 등록해 핀·사진을 얹어 현황 도면으로 만듭니다.' },
+      { id: 'mech_original', label: '설비 원도면 (장비 추출)', desc: '기존 기계설비 도면·장비일람표에서 AI/CAD로 장비 후보와 좌표를 추출해 검토 등록합니다.' },
+      { id: 'as_built', label: '실측 현황 도면 (최신)', desc: '이미 현행화된 최신 현황 도면으로 등록합니다. (배치 핀 기본 확인 완료 처리)' }
+    ];
+    const activeRoleMeta = uploadRoleOptions.find(o => o.id === this.uploadRole) || uploadRoleOptions[0];
+    const readyBaseCount = this.queue.filter(q => q.drawingRole === 'base_plan' && q.drawingFile).length;
+
     // --- 1. 일괄 업로드 존 ---
     const uploadCardHtml = `
       <div class="card">
         <h2 class="section-title">
-          <span>기계설비 도면 일괄 업로드 &amp; AI 자동 분류</span>
-          <span class="badge badge-primary">다중 업로드 · DWG · DXF · PDF · 이미지</span>
+          <span>도면 일괄 업로드 &amp; 성격 구분 (기반 도면 · 설비 원도면 · 현황 도면)</span>
+          <span class="badge badge-primary">DWG · DXF · PDF · 이미지</span>
         </h2>
+
+        <div class="upload-role-bar">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+            <span style="font-size:12.5px;font-weight:700;color:var(--text);">올릴 도면의 성격:</span>
+            <div class="seg-tabs" role="tablist">
+              ${uploadRoleOptions.map(opt => `
+                <button type="button" class="seg-btn ${this.uploadRole === opt.id ? 'active' : ''}" data-upload-role="${opt.id}">${opt.label}</button>
+              `).join('')}
+            </div>
+          </div>
+          <div class="field-hint" style="margin:0;">${escapeHtml(activeRoleMeta.desc)}</div>
+        </div>
+
         <div class="batch-dropzone" id="batchDropZone">
           <div style="font-size:13.5px;color:var(--text-sub);line-height:1.6;">
-            <strong>장비일람표 · 기계실 평면도 · 계통도 · 배관도</strong> 등 여러 장의 도면을 한꺼번에 올리세요.<br>
-            AI가 도면 표제란과 내용을 판독해 <strong>유형·층·계통을 자동 분류</strong>하고, 표지·범례는 걸러내며 <strong>도면 간 동일 장비 기호를 자동 병합</strong>합니다.
+            <strong>건축 평면도(기반 도면)</strong>부터 <strong>장비일람표 · 기계실 평면도 · 계통도 · 최신 현황 도면</strong>까지 한꺼번에 올릴 수 있습니다.<br>
+            올린 뒤에도 목록에서 도면마다 <strong>기반 도면 / 설비 원도면 / 실측 현황 도면</strong> 구분을 자유롭게 바꿀 수 있습니다.
           </div>
           <div class="sim-btns" style="justify-content:center;">
             <label class="btn btn-primary" style="cursor:pointer;">
@@ -772,6 +815,7 @@ export class DrawingBatchController {
             ${this.running ? `
               <button type="button" class="btn btn-danger-soft btn-sm" id="btnAbortBatch">분석 중단</button>
             ` : `
+              ${readyBaseCount ? `<button type="button" class="btn btn-ok-soft btn-sm" id="btnCommitBasePlansQuick">기반 도면 바로 등록 (${readyBaseCount}장)</button>` : ''}
               <button type="button" class="btn btn-primary btn-sm" id="btnRunBatchAi" ${readyCount ? '' : 'disabled'}>대기 도면 전체 AI 자동 분류·인식 (${readyCount}장)</button>
               ${readyCadCount ? `<button type="button" class="btn btn-soft btn-sm" id="btnRunBatchCadOffline">CAD 일괄 오프라인 추출 (${readyCadCount}장)</button>` : ''}
               <button type="button" class="btn btn-secondary btn-sm" id="btnClearBatchQueue">목록 비우기</button>
@@ -790,9 +834,12 @@ export class DrawingBatchController {
           <div class="batch-queue-list">
             ${filteredQueue.map(item => {
               const isAct = activeItem && activeItem.uid === item.uid;
+              const roleInfo = DRAWING_ROLES[item.drawingRole] || DRAWING_ROLES.mech_original;
               const stBadge = {
                 loading: '<span class="badge badge-gray">읽는중</span>',
-                ready: '<span class="badge badge-warn">분석대기</span>',
+                ready: item.drawingRole === 'base_plan'
+                  ? '<span class="badge badge-ok">바로 등록 가능</span>'
+                  : '<span class="badge badge-warn">분석대기</span>',
                 analyzing: '<span class="badge badge-primary">AI 분석중...</span>',
                 done: item.relevance === 'skip'
                   ? '<span class="badge badge-gray">제외 권장</span>'
@@ -803,11 +850,11 @@ export class DrawingBatchController {
                 <div class="batch-q-item ${isAct ? 'active' : ''} ${item.relevance === 'skip' ? 'is-skip' : ''}" data-qselect="${escapeHtml(item.uid)}">
                   <div class="batch-q-top">
                     <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+                      <span class="badge ${roleInfo.badgeClass}">${escapeHtml(roleInfo.short)}</span>
                       ${stBadge}
                       ${item.drawingNo ? `<span class="equip-code">${escapeHtml(item.drawingNo)}</span>` : ''}
                       <span class="badge badge-primary">${escapeHtml(item.autoCategory)}</span>
                       <span class="badge badge-gray">${escapeHtml(item.autoFloor)}</span>
-                      <span class="badge badge-gray">${escapeHtml(item.autoSystem)}</span>
                     </div>
                     <button type="button" class="btn btn-danger-soft btn-xs" data-qdel="${escapeHtml(item.uid)}" ${this.running ? 'disabled' : ''}>삭제</button>
                   </div>
@@ -1020,6 +1067,12 @@ export class DrawingBatchController {
         ? `<div class="drive-status-box" style="margin-bottom:10px;font-size:12px;"><strong>AI 요약:</strong> ${escapeHtml(item.analysis.summary)}</div>`
         : ''}
       <div class="form-grid">
+        <div class="field full">
+          <label>도면 성격 (기반 도면 · 설비 원도면 · 실측 현황 도면)</label>
+          <select id="qEditRole" class="select">
+            ${Object.values(DRAWING_ROLES).map(r => `<option value="${r.id}" ${(item.drawingRole || 'mech_original') === r.id ? 'selected' : ''}>${escapeHtml(r.label)} — ${escapeHtml(r.desc)}</option>`).join('')}
+          </select>
+        </div>
         <div class="field">
           <label>도면 번호</label>
           <input id="qEditNo" class="input" value="${escapeHtml(item.drawingNo || '')}" placeholder="예: M-101">
@@ -1058,6 +1111,19 @@ export class DrawingBatchController {
     document.getElementById('batchCadInput').addEventListener('change', onPickFiles);
     document.getElementById('batchDocInput').addEventListener('change', onPickFiles);
     document.getElementById('batchCameraInput').addEventListener('change', onPickFiles);
+
+    // Upload role selector pills
+    pane.querySelectorAll('[data-upload-role]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this.uploadRole = btn.dataset.uploadRole;
+        this.onRequestRender();
+      });
+    });
+
+    const btnCommitBaseQuick = document.getElementById('btnCommitBasePlansQuick');
+    if (btnCommitBaseQuick) {
+      btnCommitBaseQuick.addEventListener('click', () => this.commitBatch(false));
+    }
 
     // Drag & Drop 일괄 업로드
     const dropZone = document.getElementById('batchDropZone');
@@ -1166,6 +1232,23 @@ export class DrawingBatchController {
       bindMeta('qEditTitle', 'autoTitle', false);
       bindMeta('qEditCategory', 'autoCategory', true);
       bindMeta('qEditSystem', 'autoSystem', true);
+
+      const roleSel = document.getElementById('qEditRole');
+      if (roleSel) {
+        roleSel.addEventListener('change', () => {
+          activeItem.drawingRole = roleSel.value;
+          if (roleSel.value === 'base_plan') {
+            activeItem.autoCategory = '건축 평면도';
+            activeItem.includeMap = true;
+            activeItem.relevance = 'high';
+            activeItem.candidates = [];
+          } else if (roleSel.value === 'as_built') {
+            activeItem.includeMap = true;
+            activeItem.relevance = 'high';
+          }
+          this.onRequestRender();
+        });
+      }
 
       // CAD layer controls for active sheet
       if (activeItem.parsedCad) {

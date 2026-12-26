@@ -493,6 +493,7 @@ export function buildCadSyncBundle(drw, db) {
     siteName: (db && db.name) || '',
     drawing: {
       id: drw.id,
+      drawingRole: drw.drawingRole || 'as_built',
       drawingNo: drw.drawingNo || '',
       title: drw.title || '',
       floor: drw.floor || 'B1',
@@ -852,6 +853,9 @@ export function importCadSyncBundle(rawObj, db, generateNextCode) {
 
   const newDrawing = {
     id: `drw_cad_${Date.now()}`,
+    drawingRole: ['base_plan', 'mech_original', 'as_built'].includes(drwSrc.drawingRole)
+      ? drwSrc.drawingRole
+      : (pins.length === 0 ? 'base_plan' : 'mech_original'),
     drawingNo: String(drwSrc.drawingNo || '').trim(),
     title: String(drwSrc.title || drwSrc.sourceFileName || 'AutoCAD 연동 도면').trim(),
     floor,

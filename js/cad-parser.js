@@ -1364,10 +1364,15 @@ export function inferDrawingMetadata(fileName = '', extraText = '') {
   else if (fm) floor = `${fm[1] || fm[2]}F`;
 
   let drawingType = '평면도';
+  let drawingRole = 'mech_original';
   let relevance = 'high';
   if (/(표지|목차|도면목록|범례|legend|시방|특기시방|일반사항|cover|index)/i.test(hay)) {
     drawingType = '표지·범례·기타';
     relevance = 'skip';
+  } else if (/(건축\s*평면|기반\s*도면|바탕\s*도면|arch\s*plan|floor\s*plan)/i.test(hay) || /^A[-_ ]?\d{2,4}/i.test(drawingNo)) {
+    drawingType = '건축 평면도';
+    drawingRole = 'base_plan';
+    relevance = 'high';
   } else if (/(장비일람|장비표|기계장비|설비일람|일람표|schedule|equipment\s*list)/i.test(hay)) {
     drawingType = '장비일람표';
     relevance = 'high';
@@ -1383,6 +1388,9 @@ export function inferDrawingMetadata(fileName = '', extraText = '') {
   } else if (/(평면도|배치도|기계실|열원실|공조실|펌프실|plan|layout)/i.test(hay)) {
     drawingType = '평면도';
     relevance = 'high';
+  }
+  if (/(현황도|준공도|실측|as[-_ ]?built)/i.test(hay)) {
+    drawingRole = 'as_built';
   }
 
   let systemDomain = '종합';
@@ -1405,6 +1413,7 @@ export function inferDrawingMetadata(fileName = '', extraText = '') {
     drawingTitle: base || '새 기계설비 도면',
     floor,
     drawingType,
+    drawingRole,
     systemDomain,
     relevance
   };

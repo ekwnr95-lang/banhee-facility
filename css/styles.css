@@ -265,6 +265,32 @@ code { background: #f1f5f9; padding: 1px 5px; border-radius: 5px; font-size: 0.9
 .badge-warn { background: var(--warn-soft); color: var(--warn); }
 .badge-danger { background: var(--danger-soft); color: var(--danger); }
 .badge-gray { background: #f1f5f9; color: #475569; }
+.badge-role-base { background: #eef2ff; color: #4338ca; border: 1px solid #c7d2fe; }
+.badge-role-orig { background: #fffbeb; color: #b45309; border: 1px solid #fde68a; }
+.badge-role-live { background: #ecfdf5; color: #047857; border: 1px solid #a7f3d0; }
+
+.upload-role-bar {
+  background: var(--surface-sub);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+.drawing-role-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 9px 12px;
+  border-radius: 10px;
+  margin-bottom: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-sub);
+}
+.drawing-role-bar.is-base { background: #f5f7ff; border-color: #c7d2fe; }
+.drawing-role-bar.is-orig { background: #fffdf2; border-color: #fde68a; }
+.drawing-role-bar.is-live { background: #f0fdf7; border-color: #a7f3d0; }
 
 /* Equipment List */
 .equip-list { display: flex; flex-direction: column; gap: 10px; }

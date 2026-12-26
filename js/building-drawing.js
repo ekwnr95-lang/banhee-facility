@@ -8,14 +8,16 @@ import {
   normalizeBuildingItem,
   ensureBuildingInSite,
   computeSiteRollup,
-  syncSiteDerivedMeta
+  syncSiteDerivedMeta,
+  DRAWING_ROLES
 } from './storage.js';
 import { analyzeBuildingLedgerWithGemini } from './gemini-ocr.js';
 import {
   isCadFileName,
   parseCadFile,
   renderCadToCanvasData,
-  renderCadCategoryLayers
+  renderCadCategoryLayers,
+  inferDrawingMetadata
 } from './cad-parser.js';
 import {
   SVG_W,
@@ -739,16 +741,21 @@ export class BuildingDrawingController {
       <div class="card no-print" style="margin-bottom:14px;padding:12px 14px;">
         <div class="map-topbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:1;min-width:220px;">
-            <select id="selectActiveDrawing" class="select" style="flex:1;min-width:200px;">
+            <select id="selectActiveDrawing" class="select" style="flex:1;min-width:210px;">
               ${drawings.length
                 ? drawings.map(d => {
-                    const metaTag = [d.floor, d.drawingNo, d.drawingType].filter(Boolean).join(' · ');
+                    const rInfo = DRAWING_ROLES[d.drawingRole] || DRAWING_ROLES.as_built;
+                    const metaTag = [rInfo.short, d.floor, d.drawingNo].filter(Boolean).join(' · ');
                     return `<option value="${escapeHtml(d.id)}" ${drw && drw.id === d.id ? 'selected' : ''}>[${escapeHtml(metaTag)}] ${escapeHtml(d.title)} (${(d.pins || []).length}핀)</option>`;
                   }).join('')
                 : '<option value="">등록된 도면 없음</option>'}
             </select>
-            <button type="button" class="btn btn-soft btn-sm" id="btnNewBlankDrawing">+ 새 빈 도면</button>
-            <button type="button" class="btn btn-secondary btn-sm" id="btnGoExtractTab">AI 도면 분석</button>
+            <label class="btn btn-primary btn-sm" style="cursor:pointer;" title="건축 평면도(PDF·사진·DWG·DXF)를 장비 추출 없이 바로 기반 도면으로 올립니다">
+              <span>+ 기반 도면 올리기</span>
+              <input type="file" id="directBasePlanInput" accept="image/*,application/pdf,.dwg,.dxf" style="display:none;">
+            </label>
+            <button type="button" class="btn btn-soft btn-sm" id="btnNewBlankDrawing">+ 빈 현황 도면</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnGoExtractTab">도면 일괄 업로드</button>
             <label class="btn btn-secondary btn-sm" style="cursor:pointer;" title="AutoCAD 2020 추출 패키지 또는 반희설비 CAD 연동 JSON 가져오기">
               <span>AutoCAD 패키지 가져오기</span>
               <input type="file" id="cadBundleImportInput" accept=".json,application/json" style="display:none;">
@@ -764,7 +771,7 @@ export class BuildingDrawingController {
                   <button type="button" class="cad-dropdown-item" id="btnExportScr">AutoCAD 패치 스크립트 (.scr) 내보내기</button>
                   <button type="button" class="cad-dropdown-item" id="btnExportCadBundle">CAD 연동 패키지 (.json) 내보내기</button>
                   <label class="cad-dropdown-item" style="cursor:pointer;">
-                    <span>기반 도면 교체 (사진 · DWG · DXF)</span>
+                    <span>기반 도면 배경 교체 (사진 · DWG · DXF)</span>
                     <input type="file" id="replaceBaseImgInput" accept="image/*,.dwg,.dxf" style="display:none;">
                   </label>
                   <button type="button" class="cad-dropdown-item danger" id="btnDeleteDrawing">현재 도면 삭제</button>
@@ -805,6 +812,7 @@ export class BuildingDrawingController {
 
     const verifiedCount = (drw.pins || []).filter(p => p.verified).length;
     const totalPins = (drw.pins || []).length;
+    const roleInfo = DRAWING_ROLES[drw.drawingRole] || DRAWING_ROLES.as_built;
     const layerVis = this.getLayerVis(drw);
     const hasSplitCad = Boolean(drw.cadLayerImages && (drw.cadLayerImages.arch || drw.cadLayerImages.equip || drw.cadLayerImages.annotation));
     const cadBoundsInfo = getEffectiveCadBounds(drw);
@@ -837,11 +845,31 @@ export class BuildingDrawingController {
 
       <div class="asbuilt-print-area">
         <div class="asbuilt-print-header only-print">
-          <h2>${escapeHtml(db.name || db.facilityMeta.facilityName)} · ${escapeHtml(drw.title)} [${escapeHtml(drw.floor)}]</h2>
+          <h2>[${escapeHtml(roleInfo.short)}] ${escapeHtml(db.name || db.facilityMeta.facilityName)} · ${escapeHtml(drw.title)} [${escapeHtml(drw.floor)}]</h2>
           <div>작성일: ${dateISO(0)} · 유지관리자: ${escapeHtml(db.managerName || db.facilityMeta.inspector)} · 현장 실측 확인: ${verifiedCount}/${totalPins} · ${escapeHtml(scaleBadgeText)}</div>
         </div>
 
         <div class="card no-print" style="margin-bottom:14px;padding:12px 14px;">
+          <div class="drawing-role-bar ${drw.drawingRole === 'as_built' ? 'is-live' : (drw.drawingRole === 'base_plan' ? 'is-base' : 'is-orig')}">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:220px;">
+              <span class="badge ${roleInfo.badgeClass}">${escapeHtml(roleInfo.label)}</span>
+              <span style="font-size:12.5px;color:var(--text-sub);">
+                ${drw.drawingRole === 'base_plan'
+                  ? '바탕 건축 평면도입니다. 장비 핀과 현장 사진을 배치한 뒤 실측 현황 도면으로 전환하세요.'
+                  : (drw.drawingRole === 'mech_original'
+                    ? '기존 기계설비 원도면입니다. 현장과 다른 위치를 수정하고 확인 완료 후 실측 현황 도면으로 전환하세요.'
+                    : '현장 기준으로 현행화·관리 중인 실측 현황 도면입니다.')}
+              </span>
+              ${drw.sourceFileName ? `<span class="badge badge-gray">원본: ${escapeHtml(drw.sourceFileName)}</span>` : ''}
+            </div>
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              ${drw.drawingRole !== 'as_built' ? `<button type="button" class="btn btn-ok-soft btn-xs" id="btnPromoteToAsBuilt">실측 현황 도면으로 전환 ✓</button>` : ''}
+              <select id="quickDrwRoleSelect" class="select" style="width:auto;padding:4px 8px;font-size:12px;height:28px;" aria-label="도면 성격 변경">
+                ${Object.values(DRAWING_ROLES).map(r => `<option value="${r.id}" ${drw.drawingRole === r.id ? 'selected' : ''}>${escapeHtml(r.label)}</option>`).join('')}
+              </select>
+            </div>
+          </div>
+
           <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
             <div class="seg-tabs">
               ${viewModes.map(m => `<button type="button" class="seg-btn ${drw.viewMode === m.id ? 'active' : ''}" data-map-view="${m.id}">${m.label}</button>`).join('')}
@@ -1144,6 +1172,12 @@ export class BuildingDrawingController {
       return `
         <h3 class="section-title">도면 정보 · 구역/계통 편집</h3>
         <div class="field" style="margin-bottom:10px;">
+          <label>도면 성격 구분</label>
+          <select id="editDrwRole" class="select">
+            ${Object.values(DRAWING_ROLES).map(r => `<option value="${r.id}" ${(drw.drawingRole || 'as_built') === r.id ? 'selected' : ''}>${escapeHtml(r.label)}</option>`).join('')}
+          </select>
+        </div>
+        <div class="field" style="margin-bottom:10px;">
           <label>도면 제목</label>
           <div style="display:flex;gap:6px;">
             <input id="editDrwTitle" class="input" value="${escapeHtml(drw.title)}">
@@ -1284,6 +1318,71 @@ export class BuildingDrawingController {
     const goExtract = document.getElementById('btnGoExtractTab');
     if (goExtract) goExtract.addEventListener('click', () => this.setSubTab('extract'));
 
+    const directBaseInput = document.getElementById('directBasePlanInput');
+    if (directBaseInput) {
+      directBaseInput.addEventListener('change', async ev => {
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) return;
+        ev.target.value = '';
+        try {
+          const db = this.getDB();
+          if (!Array.isArray(db.drawings)) db.drawings = [];
+          const meta = inferDrawingMetadata(file.name);
+          let baseImageUrl = '';
+          let cadBounds = null;
+          let cadLayerImages = null;
+          if (isCadFileName(file.name)) {
+            this.showToast(`"${file.name}" 건축 기반 도면(CAD)을 변환 중입니다...`);
+            const parsed = await parseCadFile(file);
+            const cleanLayers = new Set(parsed.layers.filter(l => l.category !== 'annotation' && !l.off && !l.frozen).map(l => l.rawName));
+            const useLayers = cleanLayers.size ? cleanLayers : parsed.defaultEnabledLayers;
+            const rendered = renderCadToCanvasData(parsed, useLayers, { smartFit: true, showTexts: true, monochromeWalls: false });
+            baseImageUrl = rendered.dataUrl;
+            cadBounds = rendered.cadBounds || null;
+            try {
+              const split = renderCadCategoryLayers(parsed, useLayers, { smartFit: true, showTexts: true });
+              cadLayerImages = split.layers;
+              cadBounds = split.cadBounds || cadBounds;
+            } catch (_) {}
+          } else {
+            const doc = await readDocumentOrImageFile(file, 1600, 0.8);
+            baseImageUrl = doc.previewImageUrl || doc.dataUrl || '';
+          }
+          const newDrw = {
+            id: 'drw_base_' + Date.now(),
+            drawingRole: 'base_plan',
+            drawingNo: meta.drawingNo || '',
+            title: meta.drawingTitle || file.name.replace(/\.[^.]+$/, ''),
+            floor: meta.floor !== '전체' ? meta.floor : 'B1',
+            drawingType: '건축 평면도',
+            systemDomain: '종합',
+            sourceFileName: file.name,
+            baseImageUrl,
+            cadBounds,
+            scaleMmPerSvgUnit: null,
+            cadLayerImages,
+            layerVis: { bg: true, cadArch: true, cadEquip: true, cadAnnot: false, rooms: true, pipes: true, pins: true, dims: true, grid: true },
+            viewMode: 'original',
+            summary: '바탕 건축 평면도(기반 도면)로 등록됨 · [+ 장비 핀]으로 설비를 배치하고 현장 사진을 연동해 현황 도면으로 업데이트하세요.',
+            rooms: [],
+            pipes: [],
+            pins: [],
+            measurements: [],
+            updatedAt: new Date().toISOString()
+          };
+          db.drawings.unshift(newDrw);
+          this.selectedDrawingId = newDrw.id;
+          this.selectedPinId = null;
+          this.resetViewport();
+          await this.persistDB();
+          this.showToast(`기반 도면 "${newDrw.title}"을 등록했습니다. 이제 장비 핀을 배치해 보세요.`);
+          this.render();
+        } catch (err) {
+          this.showToast(`기반 도면 등록 실패: ${err && err.message ? err.message : '파일을 읽지 못했습니다.'}`);
+        }
+      });
+    }
+
     const bundleImport = document.getElementById('cadBundleImportInput');
     if (bundleImport) {
       bundleImport.addEventListener('change', async ev => {
@@ -1316,6 +1415,7 @@ export class BuildingDrawingController {
         if (!db.drawings) db.drawings = [];
         const newDrw = {
           id: 'drw_' + Date.now(),
+          drawingRole: 'as_built',
           title: `기계실 현황 도면 #${db.drawings.length + 1}`,
           floor: 'B1',
           drawingType: '평면도',
@@ -1352,6 +1452,29 @@ export class BuildingDrawingController {
         this.measureStartPt = null;
         this.calibratingMeasureId = null;
         this.resetViewport();
+        this.render();
+      });
+    }
+
+    // Role quick switch & Promote to As-Built
+    const btnPromote = document.getElementById('btnPromoteToAsBuilt');
+    if (btnPromote) {
+      btnPromote.addEventListener('click', async () => {
+        drw.drawingRole = 'as_built';
+        drw.updatedAt = new Date().toISOString();
+        await this.persistDB();
+        this.showToast(`"${drw.title}" 도면을 [실측 현황 도면]으로 전환했습니다.`);
+        this.render();
+      });
+    }
+    const quickRoleSel = document.getElementById('quickDrwRoleSelect');
+    if (quickRoleSel) {
+      quickRoleSel.addEventListener('change', async () => {
+        drw.drawingRole = quickRoleSel.value;
+        drw.updatedAt = new Date().toISOString();
+        await this.persistDB();
+        const rInfo = DRAWING_ROLES[drw.drawingRole] || DRAWING_ROLES.as_built;
+        this.showToast(`도면 성격을 [${rInfo.label}]으로 변경했습니다.`);
         this.render();
       });
     }
@@ -1907,6 +2030,8 @@ export class BuildingDrawingController {
     const btnSaveDrwMeta = document.getElementById('btnSaveDrwMeta');
     if (btnSaveDrwMeta) {
       btnSaveDrwMeta.addEventListener('click', async () => {
+        const roleEl = document.getElementById('editDrwRole');
+        if (roleEl && DRAWING_ROLES[roleEl.value]) drw.drawingRole = roleEl.value;
         drw.title = document.getElementById('editDrwTitle').value.trim() || drw.title;
         drw.summary = document.getElementById('editDrwSummary').value.trim();
         drw.updatedAt = new Date().toISOString();
