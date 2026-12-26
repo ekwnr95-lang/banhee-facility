@@ -1,0 +1,2986 @@
+import { STATUTORY_GROUPS, CAT_LABEL, CYCLE_MONTHS, SIM_PRESETS } from './constants.js';
+import {
+  dateISO, addMonthsISO, diffDays, formatDday, formatStamp,
+  escapeHtml, sortLogs, getUrgentPart, compressImageFile,
+  triggerDownload, csvEscape, parseCsv
+} from './utils.js';
+import {
+  createDefaultDB, normalizeEquipmentObj, sanitizeLoadedDB,
+  createNewSite, getActiveSite, countAllEquipments,
+  computeSiteRollup, ensureBuildingInSite, syncSiteDerivedMeta,
+  loadMainDB, saveMainDB, loadBackupMeta, saveBackupMeta,
+  loadDriveConfig, saveDriveConfig, loadGeminiConfig, saveGeminiConfig
+} from './storage.js';
+import { DriveSyncManager, explainFilePickerError } from './drive-sync.js';
+import { analyzeNameplateWithGemini } from './gemini-ocr.js';
+import {
+  buildEquipmentQrPayload, parseEquipmentIdFromQr,
+  generateQrSvg, QrCameraScanner
+} from './qr.js';
+import {
+  renderInventoryReportHtml, renderChecklistReportHtml, renderQrLabelsSheetHtml, getPeriodKey
+} from './reports.js';
+import { FORM2_TEMPLATES } from './checklist-templates.js';
+import { FORM1_TEMPLATES } from './inventory-templates.js';
+import { BuildingDrawingController } from './building-drawing.js';
+import { mountDesignSpecEditor, ensureInventorySpec } from './spec-editor.js';
+
+// --- App State ---
+let rootDB = createDefaultDB(false);
+let db = getActiveSite(rootDB); // 현재 활성 관리현장 (site)
+let selectedId = null;
+let activeView = 'dashboard';
+let kpiFilter = 'all';
+let buildingFilter = '';
+let reportBuildingFilter = '';
+let groupByBuilding = true;
+let currentReport = 'inventory';
+let currentHalf = (new Date().getMonth() + 1) <= 6 ? '상반기' : '하반기';
+let currentReportYear = new Date().getFullYear();
+let currentInventoryScope = 'all';
+let currentChecklistScope = 'all';
+let pendingPhotoDataUrl = '';
+let editingPartId = null;
+let editingLogId = null;
+let pendingJsonPayload = null;
+let pendingCsvRows = null;
+let deferredInstallPrompt = null;
+let currentQrEquipment = null;
+let qrScanner = null;
+let driveSync = null;
+let buildingCtrl = null;
+let regSpecEditor = null;
+
+// --- Toast ---
+let toastTimer = null;
+function showToast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2700);
+}
+
+// --- Safe Confirm Modal ---
+let confirmOnOk = null;
+let confirmOnCancel = null;
+function openConfirm({ title, desc, okText = '확인', okStyle = 'btn-danger', onOk, onCancel }) {
+  document.getElementById('confirmTitle').textContent = title;
+  document.getElementById('confirmDesc').textContent = desc;
+  const okBtn = document.getElementById('btnConfirmOk');
+  okBtn.textContent = okText;
+  okBtn.className = `btn btn-sm ${okStyle}`;
+  confirmOnOk = onOk || null;
+  confirmOnCancel = onCancel || null;
+  document.getElementById('confirmModal').classList.add('open');
+}
+function closeConfirm(runCancel = false) {
+  const cancelFn = confirmOnCancel;
+  document.getElementById('confirmModal').classList.remove('open');
+  confirmOnOk = null;
+  confirmOnCancel = null;
+  if (runCancel && typeof cancelFn === 'function') cancelFn();
+}
+
+// --- Shared Fullscreen Photo Lightbox ---
+function openAppLightbox(src, title = '사진 크게 보기') {
+  if (!src) return;
+  const img = document.getElementById('appLightboxImg');
+  const titleEl = document.getElementById('appLightboxTitle');
+  const modal = document.getElementById('appLightboxModal');
+  if (!img || !modal) return;
+  img.src = src;
+  if (titleEl) titleEl.textContent = title;
+  modal.classList.add('open');
+}
+function closeAppLightbox() {
+  const modal = document.getElementById('appLightboxModal');
+  const img = document.getElementById('appLightboxImg');
+  if (modal) modal.classList.remove('open');
+  if (img) img.src = '';
+}
+
+// --- Persistence & Multi-Site Helpers ---
+async function persistDB(options = {}) {
+  if (db) syncSiteDerivedMeta(db);
+  if (!options.keepTimestamp) rootDB.updatedAt = new Date().toISOString();
+  const ok = await saveMainDB(rootDB);
+  if (!ok) {
+    showToast('기기 저장 공간이 부족합니다. Drive로 백업해 주세요.');
+  }
+  if (!options.fromRemoteSync && driveSync) {
+    driveSync.markDirty();
+  }
+  updateBackupStats();
+}
+
+function renderSiteSwitchers() {
+  const sites = (rootDB && rootDB.sites) || [];
+  const opts = sites.map(s => {
+    const bCnt = (s.buildings || []).length;
+    return `<option value="${escapeHtml(s.id)}" ${s.id === rootDB.activeSiteId ? 'selected' : ''}>${escapeHtml(s.name)} (${bCnt}동)</option>`;
+  }).join('');
+  ['siteSwitchSide', 'siteSwitchMobile'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel) {
+      sel.innerHTML = opts;
+      sel.value = rootDB.activeSiteId;
+    }
+  });
+}
+
+function populateBuildingSuggestions() {
+  const blds = (db && Array.isArray(db.buildings) && db.buildings.length)
+    ? db.buildings.map(b => b.name)
+    : ['본관'];
+  const dl = document.getElementById('buildingSuggestions');
+  if (dl) {
+    dl.innerHTML = blds.map(name => `<option value="${escapeHtml(name)}"></option>`).join('');
+  }
+  const regB = document.getElementById('regBuilding');
+  if (regB && (!regB.value.trim() || !blds.includes(regB.value.trim()))) {
+    if (!regB.value.trim()) regB.value = blds[0];
+  }
+}
+
+async function switchActiveSite(siteId) {
+  if (!rootDB.sites.some(s => s.id === siteId)) return;
+  rootDB.activeSiteId = siteId;
+  db = getActiveSite(rootDB);
+  selectedId = db.equipments[0] ? db.equipments[0].id : null;
+  kpiFilter = 'all';
+  buildingFilter = '';
+  reportBuildingFilter = '';
+  if (buildingCtrl) {
+    buildingCtrl.selectedBuildingId = db.buildings[0] ? db.buildings[0].id : null;
+    buildingCtrl.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
+    buildingCtrl.selectedPinId = null;
+  }
+  const regB = document.getElementById('regBuilding');
+  if (regB && db.buildings[0]) regB.value = db.buildings[0].name;
+  syncFacilityMetaFromBuilding();
+  renderSiteSwitchers();
+  populateBuildingSuggestions();
+  await persistDB({ keepTimestamp: true });
+  if (activeView === 'dashboard') renderDashboard();
+  if (activeView === 'building' && buildingCtrl) buildingCtrl.render();
+  if (activeView === 'detail') renderDetail();
+  if (activeView === 'report') renderReport();
+  updateCodePreview();
+  showToast(`관리현장 전환: ${db.name}`);
+}
+
+function renderSiteModalList() {
+  const wrap = document.getElementById('siteListContainer');
+  if (!wrap) return;
+  const sites = rootDB.sites || [];
+  wrap.innerHTML = sites.map(s => {
+    const isAct = s.id === rootDB.activeSiteId;
+    const rollup = computeSiteRollup(s);
+    const areaText = rollup.totalFloorAreaSum > 0 ? `${rollup.totalFloorAreaSum.toLocaleString()}㎡` : '면적 미입력';
+    return `
+      <div class="site-modal-item ${isAct ? 'active' : ''}">
+        <div style="flex:1;min-width:0;">
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <strong>${escapeHtml(s.name)}</strong>
+            ${isAct ? '<span class="badge badge-primary">현재 선택</span>' : ''}
+            <span class="badge badge-gray">${rollup.buildingCount}동 · ${areaText}</span>
+            <span class="badge badge-gray">장비 ${(s.equipments || []).length}대</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-sub);margin-top:2px;">
+            ${s.ownerManager ? `관리주체: ${escapeHtml(s.ownerManager)} · ` : ''}${escapeHtml(s.roadAddress || '주소 미입력')}
+          </div>
+        </div>
+        <div style="display:flex;gap:6px;flex-shrink:0;">
+          ${!isAct ? `<button type="button" class="btn btn-primary btn-xs" data-site-switch="${escapeHtml(s.id)}">전환</button>` : ''}
+          ${sites.length > 1 ? `<button type="button" class="btn btn-danger-soft btn-xs" data-site-del="${escapeHtml(s.id)}">삭제</button>` : ''}
+        </div>
+      </div>
+    `;
+  }).join('');
+
+  wrap.querySelectorAll('[data-site-switch]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      await switchActiveSite(btn.dataset.siteSwitch);
+      document.getElementById('siteModal').classList.remove('open');
+    });
+  });
+
+  wrap.querySelectorAll('[data-site-del]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = rootDB.sites.find(x => x.id === btn.dataset.siteDel);
+      if (!target || rootDB.sites.length <= 1) return;
+      openConfirm({
+        title: '관리현장 삭제',
+        desc: `"${target.name}" 관리현장과 소속 건물 ${(target.buildings || []).length}동 · 장비 ${(target.equipments || []).length}대를 모두 삭제할까요?`,
+        okText: '현장 삭제',
+        onOk: async () => {
+          rootDB.sites = rootDB.sites.filter(x => x.id !== target.id);
+          if (rootDB.activeSiteId === target.id) {
+            rootDB.activeSiteId = rootDB.sites[0].id;
+            db = getActiveSite(rootDB);
+            selectedId = db.equipments[0] ? db.equipments[0].id : null;
+          }
+          await persistDB();
+          renderSiteSwitchers();
+          populateBuildingSuggestions();
+          renderSiteModalList();
+          if (activeView === 'dashboard') renderDashboard();
+          if (activeView === 'building' && buildingCtrl) buildingCtrl.render();
+          if (activeView === 'report') renderReport();
+          showToast(`"${target.name}" 현장을 삭제했습니다.`);
+        }
+      });
+    });
+  });
+}
+
+function openSiteModal() {
+  renderSiteModalList();
+  const mgrInp = document.getElementById('newSiteMgr');
+  if (mgrInp && !mgrInp.value && db && db.managerName) mgrInp.value = db.managerName;
+  document.getElementById('siteModal').classList.add('open');
+}
+
+async function applyLoadedDB(newDb, fromRemoteSync) {
+  const sanitized = sanitizeLoadedDB(newDb, db && db.facilityMeta);
+  if (!sanitized) return;
+  rootDB = sanitized;
+  db = getActiveSite(rootDB);
+  buildingFilter = '';
+  reportBuildingFilter = '';
+  if (!db.equipments.some(e => e.id === selectedId)) {
+    selectedId = db.equipments[0] ? db.equipments[0].id : null;
+  }
+  if (buildingCtrl) {
+    buildingCtrl.selectedBuildingId = db.buildings[0] ? db.buildings[0].id : null;
+    buildingCtrl.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
+  }
+  await persistDB({ fromRemoteSync, keepTimestamp: fromRemoteSync });
+  renderSiteSwitchers();
+  populateBuildingSuggestions();
+  syncFacilityMetaFromBuilding();
+  if (activeView === 'dashboard') renderDashboard();
+  if (activeView === 'building' && buildingCtrl) buildingCtrl.render();
+  if (activeView === 'detail') renderDetail();
+  if (activeView === 'report') renderReport();
+  updateCodePreview();
+}
+
+function syncFacilityMetaFromBuilding() {
+  if (!db) return;
+  syncSiteDerivedMeta(db);
+  document.getElementById('repFacilityName').value = db.facilityMeta.facilityName;
+  document.getElementById('repAddress').value = db.facilityMeta.address || '';
+  document.getElementById('repInspector').value = db.facilityMeta.inspector;
+  renderSiteSwitchers();
+  populateBuildingSuggestions();
+}
+
+// --- Code Generator ---
+function generateNextCode(building, floor, cat) {
+  const b = (building || '본관').trim().replace(/\s+/g, '');
+  const f = (floor || 'B1').trim().replace(/\s+/g, '').toUpperCase();
+  const c = (cat || 'PMP').trim().toUpperCase();
+  const prefix = `${b}-${f}-${c}-`;
+  let maxNum = 0;
+  db.equipments.forEach(eq => {
+    if (eq.id.startsWith(prefix)) {
+      const num = parseInt(eq.id.slice(prefix.length), 10);
+      if (!Number.isNaN(num) && num > maxNum) maxNum = num;
+    }
+  });
+  return `${prefix}${String(maxNum + 1).padStart(2, '0')}`;
+}
+
+function updateCodePreview() {
+  const b = document.getElementById('regBuilding').value;
+  const f = document.getElementById('regFloor').value;
+  const c = document.getElementById('regCat').value;
+  const loc = document.getElementById('regLocation') ? document.getElementById('regLocation').value : '';
+  const code = generateNextCode(b, f, c);
+  document.getElementById('genCodePreview').textContent = code;
+  if (regSpecEditor) {
+    regSpecEditor.setMeta({ code, location: loc || `${b || '본관'} ${f || 'B1'}` });
+  }
+}
+
+function buildCategoryOptionsHtml(selectedCode = '') {
+  return STATUTORY_GROUPS.map(g => {
+    const opts = g.items.map(item =>
+      `<option value="${item.code}" ${selectedCode === item.code ? 'selected' : ''}>${item.code} · ${escapeHtml(item.name)}</option>`
+    ).join('');
+    return `<optgroup label="${g.no}. ${escapeHtml(g.name)}">${opts}</optgroup>`;
+  }).join('');
+}
+
+function populateCategorySelects() {
+  document.getElementById('regCat').innerHTML = buildCategoryOptionsHtml('PMP');
+}
+
+function populateDynamicFilters() {
+  const bldSel = document.getElementById('filterBuilding');
+  const floorSel = document.getElementById('filterFloor');
+  const catSel = document.getElementById('filterCat');
+  const prevFloor = floorSel.value;
+  const prevCat = catSel.value;
+
+  const bldSet = new Set((db.buildings || []).map(b => b.name));
+  db.equipments.forEach(e => { if (e.building) bldSet.add(e.building); });
+  if (bldSel) {
+    bldSel.innerHTML = `<option value="">전체 건물 (${bldSet.size}동)</option>` +
+      Array.from(bldSet).map(b => `<option value="${escapeHtml(b)}">${escapeHtml(b)}</option>`).join('');
+    bldSel.value = bldSet.has(buildingFilter) ? buildingFilter : '';
+    buildingFilter = bldSel.value;
+  }
+
+  const floorSet = new Set(['B2', 'B1', '1F', '2F', 'RF']);
+  db.equipments.forEach(e => { if (e.floor) floorSet.add(e.floor); });
+  floorSel.innerHTML = `<option value="">전체 층</option>` +
+    Array.from(floorSet).map(f => `<option value="${escapeHtml(f)}">${escapeHtml(f)}</option>`).join('');
+  floorSel.value = floorSet.has(prevFloor) ? prevFloor : '';
+
+  catSel.innerHTML = `<option value="">전체 분류 (별표 1)</option>` + buildCategoryOptionsHtml(prevCat);
+  if (!prevCat) catSel.value = '';
+}
+
+function populateReportYears() {
+  const yearSel = document.getElementById('repYear');
+  const nowYear = new Date().getFullYear();
+  const years = new Set([nowYear - 1, nowYear, nowYear + 1]);
+  db.equipments.forEach(e => {
+    (e.logs || []).forEach(l => {
+      const y = parseInt(String(l.date || '').slice(0, 4), 10);
+      if (!Number.isNaN(y) && y > 2000 && y < 2100) years.add(y);
+    });
+  });
+  const sorted = Array.from(years).sort((a, b) => b - a);
+  yearSel.innerHTML = sorted.map(y => `<option value="${y}">${y}년</option>`).join('');
+  if (!years.has(currentReportYear)) currentReportYear = nowYear;
+  yearSel.value = String(currentReportYear);
+}
+
+// --- Routing ---
+function switchView(viewName) {
+  activeView = viewName;
+  editingPartId = null;
+  editingLogId = null;
+  document.querySelectorAll('.view').forEach(v => v.classList.remove('active'));
+  const target = document.getElementById(`view-${viewName}`);
+  if (target) target.classList.add('active');
+
+  document.querySelectorAll('[data-nav]').forEach(btn => {
+    if (btn.classList.contains('nav-btn') || btn.classList.contains('bottom-btn')) {
+      btn.classList.toggle('active', btn.dataset.nav === viewName);
+    }
+  });
+
+  if (viewName === 'dashboard') renderDashboard();
+  if (viewName === 'building' && buildingCtrl) buildingCtrl.render();
+  if (viewName === 'register') {
+    const regB = document.getElementById('regBuilding');
+    if (regB) {
+      if (buildingFilter) regB.value = buildingFilter;
+      else if (!regB.value.trim() && db.buildings && db.buildings[0]) regB.value = db.buildings[0].name;
+    }
+    updateCodePreview();
+    refreshAiBadge();
+  }
+  if (viewName === 'detail') renderDetail();
+  if (viewName === 'report') renderReport();
+  try { window.scrollTo(0, 0); } catch (_) {}
+}
+
+function handleHashNavigation() {
+  const hash = window.location.hash || '';
+  if (!hash) return;
+  const equipMatch = /^#equip=(.+)$/i.exec(hash);
+  if (equipMatch) {
+    let id = equipMatch[1];
+    try { id = decodeURIComponent(id); } catch (_) {}
+    const found = db.equipments.find(e => e.id === id);
+    if (found) {
+      selectedId = found.id;
+      switchView('detail');
+      showToast(`QR 장비 열기: ${found.id}`);
+    } else {
+      showToast(`장비번호 "${id}"를 현재 DB에서 찾을 수 없습니다.`);
+    }
+    return;
+  }
+  const viewMatch = /^#view=(dashboard|building|register|detail|report)$/i.exec(hash);
+  if (viewMatch) switchView(viewMatch[1]);
+}
+
+// --- Dashboard (Building-Centric Overview & Grouping) ---
+function renderBuildingOverviewStrip() {
+  const strip = document.getElementById('buildingOverviewStrip');
+  if (!strip) return;
+  const buildings = (db.buildings && db.buildings.length) ? db.buildings : [{ id: 'b0', name: '본관', totalFloorArea: '', floorsUnder: '', floorsAbove: '' }];
+  const rollup = computeSiteRollup(db);
+
+  const countAlerts = equips => {
+    let n = 0;
+    equips.forEach(e => {
+      const dd = diffDays(e.nextCheckDate);
+      const up = getUrgentPart(e);
+      if ((dd !== null && dd <= 7) || (up && up.days <= 14)) n++;
+    });
+    return n;
+  };
+
+  const totalAlerts = countAlerts(db.equipments);
+  const allCard = `
+    <button type="button" class="bld-ov-card ${buildingFilter === '' ? 'active' : ''}" data-ov-bld="">
+      <div class="bld-ov-top">
+        <strong>${escapeHtml(db.name || '전체 단지')}</strong>
+        <span class="badge ${buildingFilter === '' ? 'badge-primary' : 'badge-gray'}">${buildings.length}동 통합</span>
+      </div>
+      <div class="bld-ov-stats">
+        <span>장비 <b>${db.equipments.length}대</b></span>
+        ${rollup.totalFloorAreaSum > 0 ? `<span>합산 ${rollup.totalFloorAreaSum.toLocaleString()}㎡</span>` : ''}
+        ${totalAlerts > 0 ? `<span class="bld-ov-alert">주의 ${totalAlerts}</span>` : ''}
+      </div>
+    </button>
+  `;
+
+  const eachCards = buildings.map(b => {
+    const eqs = db.equipments.filter(e => (e.building || '본관') === b.name);
+    const alerts = countAlerts(eqs);
+    const areaNum = parseFloat(String(b.totalFloorArea || '').replace(/,/g, ''));
+    const areaStr = !Number.isNaN(areaNum) && areaNum > 0 ? `${areaNum.toLocaleString()}㎡` : '';
+    const flStr = (b.floorsUnder || b.floorsAbove) ? `B${b.floorsUnder || 0}~${b.floorsAbove || 0}F` : '';
+    return `
+      <button type="button" class="bld-ov-card ${buildingFilter === b.name ? 'active' : ''}" data-ov-bld="${escapeHtml(b.name)}">
+        <div class="bld-ov-top">
+          <strong>${escapeHtml(b.name)}</strong>
+          <span class="badge ${buildingFilter === b.name ? 'badge-primary' : 'badge-gray'}">${eqs.length}대</span>
+        </div>
+        <div class="bld-ov-stats">
+          <span>${escapeHtml([areaStr, flStr].filter(Boolean).join(' · ') || b.mainUse || '동 정보 미입력')}</span>
+          ${alerts > 0 ? `<span class="bld-ov-alert">주의 ${alerts}</span>` : ''}
+        </div>
+      </button>
+    `;
+  }).join('');
+
+  strip.innerHTML = `
+    ${allCard}
+    ${eachCards}
+    <button type="button" class="bld-ov-card bld-ov-add" id="btnDashAddBuilding">
+      <strong>+ 건물(동) 관리</strong>
+      <span>동 추가 · 건축물대장</span>
+    </button>
+  `;
+
+  strip.querySelectorAll('[data-ov-bld]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      buildingFilter = btn.dataset.ovBld;
+      const sel = document.getElementById('filterBuilding');
+      if (sel) sel.value = buildingFilter;
+      renderDashboard();
+    });
+  });
+
+  const addBtn = document.getElementById('btnDashAddBuilding');
+  if (addBtn) {
+    addBtn.addEventListener('click', () => {
+      if (buildingCtrl) buildingCtrl.subTab = 'info';
+      switchView('building');
+    });
+  }
+}
+
+function renderKPIs() {
+  const scopeEquips = buildingFilter
+    ? db.equipments.filter(e => (e.building || '본관') === buildingFilter)
+    : db.equipments;
+  const total = scopeEquips.length;
+  const perf = scopeEquips.filter(e => e.perfTarget === '대상').length;
+  let dueSoon = 0;
+  let partAlert = 0;
+  scopeEquips.forEach(e => {
+    const dd = diffDays(e.nextCheckDate);
+    if (dd !== null && dd <= 7) dueSoon++;
+    const up = getUrgentPart(e);
+    if (up && up.days <= 14) partAlert++;
+  });
+  document.getElementById('kpiTotal').textContent = total;
+  document.getElementById('kpiPerf').textContent = perf;
+  document.getElementById('kpiDueSoon').textContent = dueSoon;
+  document.getElementById('kpiPartAlert').textContent = partAlert;
+  const navAlert = document.getElementById('navAlertCount');
+  let siteAlerts = 0;
+  db.equipments.forEach(e => {
+    const dd = diffDays(e.nextCheckDate);
+    if (dd !== null && dd <= 7) siteAlerts++;
+    const up = getUrgentPart(e);
+    if (up && up.days <= 14) siteAlerts++;
+  });
+  navAlert.textContent = siteAlerts;
+  navAlert.style.display = siteAlerts > 0 ? 'inline-flex' : 'none';
+
+  document.querySelectorAll('[data-kpi-filter]').forEach(btn => {
+    btn.classList.toggle('active-filter', btn.dataset.kpiFilter === kpiFilter && kpiFilter !== 'all');
+  });
+
+  const notice = document.getElementById('kpiFilterNotice');
+  if (kpiFilter === 'all' && !buildingFilter) {
+    notice.style.display = 'none';
+  } else {
+    const labelMap = { perf: '성능점검 대상', dueSoon: '점검 예정 (7일 이내·초과)', partAlert: '부속 교체 임박·초과 (D-14 이하)' };
+    const chips = [];
+    if (buildingFilter) chips.push(`<span class="badge badge-primary">건물 필터: ${escapeHtml(buildingFilter)}</span>`);
+    if (kpiFilter !== 'all') chips.push(`<span class="badge badge-primary">빠른 필터: ${labelMap[kpiFilter]}</span>`);
+    notice.style.display = 'flex';
+    notice.innerHTML = `${chips.join(' ')} <button type="button" class="btn btn-secondary btn-xs" id="btnClearKpiFilter">필터 해제</button>`;
+    document.getElementById('btnClearKpiFilter').addEventListener('click', () => {
+      kpiFilter = 'all';
+      buildingFilter = '';
+      const sel = document.getElementById('filterBuilding');
+      if (sel) sel.value = '';
+      renderDashboard();
+    });
+  }
+}
+
+function renderEquipCardHtml(e) {
+  const checkDays = diffDays(e.nextCheckDate);
+  const urgentPart = getUrgentPart(e);
+  const badges = [];
+  if (e.perfTarget === '대상') badges.push(`<span class="badge badge-primary">성능점검 대상</span>`);
+  if (checkDays !== null && checkDays <= 7) {
+    badges.push(`<span class="badge ${checkDays < 0 ? 'badge-danger' : 'badge-warn'}">점검 ${formatDday(checkDays)}</span>`);
+  }
+  if (urgentPart && urgentPart.days <= 14) {
+    badges.push(`<span class="badge ${urgentPart.days < 0 ? 'badge-danger' : 'badge-warn'}">${escapeHtml(urgentPart.name)} ${formatDday(urgentPart.days)}</span>`);
+  }
+  const sorted = sortLogs(e.logs);
+  const lastCheck = sorted.find(l => l.type === '점검');
+  if (lastCheck && lastCheck.result === '부적합') {
+    badges.push(`<span class="badge badge-danger">최근 부적합</span>`);
+  }
+  const totalPhotos = (e.photoDataUrl ? 1 : 0) + (Array.isArray(e.photos) ? e.photos.length : 0);
+  if (totalPhotos > 0) badges.push(`<span class="badge badge-gray">사진 ${totalPhotos}장</span>`);
+
+  return `
+    <article class="equip-card" data-open-id="${escapeHtml(e.id)}" role="button" tabindex="0">
+      <div class="equip-main">
+        <div class="equip-top">
+          <span class="equip-code">${escapeHtml(e.id)}</span>
+          <span class="equip-name">${escapeHtml(e.name)}</span>
+          ${badges.join('')}
+        </div>
+        <div class="equip-meta">
+          <span>${escapeHtml(CAT_LABEL[e.cat] || e.cat)}</span>
+          <span>${escapeHtml(e.location || `${e.building} ${e.floor}`)}</span>
+          <span>${escapeHtml(e.capacity || '[규격 미기입]')}</span>
+          <span>${escapeHtml(e.maker || '-')} · ${escapeHtml(e.model || '-')}</span>
+        </div>
+      </div>
+      <div class="equip-right">
+        <span class="badge badge-gray">${escapeHtml(e.cycle)}</span>
+        <span class="equip-dday">다음 점검: ${escapeHtml(e.nextCheckDate || '-')} (${formatDday(checkDays)})</span>
+      </div>
+    </article>
+  `;
+}
+
+function renderDashboard() {
+  populateDynamicFilters();
+  renderBuildingOverviewStrip();
+  renderKPIs();
+  const q = document.getElementById('searchInput').value.trim().toLowerCase();
+  const fl = document.getElementById('filterFloor').value;
+  const ct = document.getElementById('filterCat').value;
+
+  const list = db.equipments.filter(e => {
+    if (buildingFilter && (e.building || '본관') !== buildingFilter) return false;
+    if (kpiFilter === 'perf' && e.perfTarget !== '대상') return false;
+    if (kpiFilter === 'dueSoon') {
+      const dd = diffDays(e.nextCheckDate);
+      if (dd === null || dd > 7) return false;
+    }
+    if (kpiFilter === 'partAlert') {
+      const up = getUrgentPart(e);
+      if (!up || up.days > 14) return false;
+    }
+    if (fl && e.floor !== fl) return false;
+    if (ct && e.cat !== ct) return false;
+    if (q) {
+      const hay = `${e.id} ${e.name} ${e.model} ${e.maker} ${e.location} ${e.building}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  const wrap = document.getElementById('equipList');
+  if (!db.equipments.length) {
+    wrap.innerHTML = `
+      <div class="empty-state">
+        [${escapeHtml(db.name)}] 현장에 등록된 설비가 없습니다.<br>
+        우측 상단의 <strong>+ 명판 스캔·등록</strong>으로 첫 장비를 등록하거나,<br>
+        <strong>건축물 · 도면</strong>에서 도면을 일괄 업로드해 보세요.
+      </div>`;
+    return;
+  }
+  if (!list.length) {
+    wrap.innerHTML = `<div class="empty-state">조건에 맞는 설비가 없습니다. 건물(동)·검색어·필터를 조정해 주세요.</div>`;
+    return;
+  }
+
+  const shouldGroup = groupByBuilding && !buildingFilter && ((db.buildings || []).length > 1 || new Set(list.map(e => e.building || '본관')).size > 1);
+  if (shouldGroup) {
+    const groups = new Map();
+    (db.buildings || []).forEach(b => groups.set(b.name, { meta: b, items: [] }));
+    list.forEach(e => {
+      const bn = e.building || '본관';
+      if (!groups.has(bn)) groups.set(bn, { meta: { name: bn }, items: [] });
+      groups.get(bn).items.push(e);
+    });
+    const sections = [];
+    groups.forEach(({ meta, items }, bName) => {
+      if (!items.length) return;
+      const areaNum = parseFloat(String(meta.totalFloorArea || '').replace(/,/g, ''));
+      const metaDesc = [
+        !Number.isNaN(areaNum) && areaNum > 0 ? `연면적 ${areaNum.toLocaleString()}㎡` : '',
+        (meta.floorsUnder || meta.floorsAbove) ? `B${meta.floorsUnder || 0}~${meta.floorsAbove || 0}F` : '',
+        meta.mainUse || ''
+      ].filter(Boolean).join(' · ');
+      sections.push(`
+        <div class="bld-group-section">
+          <div class="bld-group-head">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <strong class="bld-group-title">${escapeHtml(bName)}</strong>
+              <span class="badge badge-primary">${items.length}대</span>
+              ${metaDesc ? `<span class="bld-group-meta">${escapeHtml(metaDesc)}</span>` : ''}
+            </div>
+            <button type="button" class="btn btn-secondary btn-xs" data-focus-bld="${escapeHtml(bName)}">이 동만 보기</button>
+          </div>
+          <div class="equip-list">${items.map(renderEquipCardHtml).join('')}</div>
+        </div>
+      `);
+    });
+    wrap.innerHTML = sections.join('');
+    wrap.querySelectorAll('[data-focus-bld]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        buildingFilter = btn.dataset.focusBld;
+        const sel = document.getElementById('filterBuilding');
+        if (sel) sel.value = buildingFilter;
+        renderDashboard();
+      });
+    });
+  } else {
+    wrap.innerHTML = list.map(renderEquipCardHtml).join('');
+  }
+
+  wrap.querySelectorAll('.equip-card').forEach(card => {
+    const open = () => {
+      selectedId = card.dataset.openId;
+      switchView('detail');
+    };
+    card.addEventListener('click', open);
+    card.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+    });
+  });
+}
+
+// --- Detail View ---
+function getOrderedEquipmentsForNav() {
+  const groups = new Map();
+  (db.buildings || []).forEach(b => groups.set(b.name, []));
+  (db.equipments || []).forEach(e => {
+    const bn = e.building || '본관';
+    if (!groups.has(bn)) groups.set(bn, []);
+    groups.get(bn).push(e);
+  });
+  const ordered = [];
+  const groupedEntries = [];
+  groups.forEach((items, bName) => {
+    if (!items.length) return;
+    groupedEntries.push({ bName, items });
+    items.forEach(e => ordered.push(e));
+  });
+  return { ordered, groupedEntries };
+}
+
+function renderDetailQuickBar(eq) {
+  const sel = document.getElementById('detailQuickSwitch');
+  const prevBtn = document.getElementById('btnDetailPrev');
+  const nextBtn = document.getElementById('btnDetailNext');
+  if (!sel || !prevBtn || !nextBtn) return;
+  const quickNav = sel.closest('.detail-quick-nav');
+  const { ordered, groupedEntries } = getOrderedEquipmentsForNav();
+  if (!ordered.length || !eq) {
+    if (quickNav) quickNav.style.display = 'none';
+    sel.innerHTML = '';
+    prevBtn.disabled = true;
+    nextBtn.disabled = true;
+    return;
+  }
+  if (quickNav) quickNav.style.display = 'flex';
+  sel.innerHTML = groupedEntries.map(({ bName, items }) => `
+    <optgroup label="${escapeHtml(bName)} (${items.length}대)">
+      ${items.map(item => `<option value="${escapeHtml(item.id)}" ${item.id === eq.id ? 'selected' : ''}>${escapeHtml(item.id)} · ${escapeHtml(item.name)}</option>`).join('')}
+    </optgroup>
+  `).join('');
+  sel.value = eq.id;
+  const idx = ordered.findIndex(e => e.id === eq.id);
+  prevBtn.disabled = ordered.length <= 1 || idx <= 0;
+  nextBtn.disabled = ordered.length <= 1 || idx < 0 || idx >= ordered.length - 1;
+}
+
+function renderDetail() {
+  const container = document.getElementById('detailContent');
+  const eq = db.equipments.find(e => e.id === selectedId) || db.equipments[0];
+  renderDetailQuickBar(eq);
+  if (!eq) {
+    container.innerHTML = `<div class="empty-state">등록된 장비가 없습니다. 먼저 장비를 등록해 주세요.</div>`;
+    return;
+  }
+  selectedId = eq.id;
+  eq.logs = sortLogs(eq.logs);
+  const checkDays = diffDays(eq.nextCheckDate);
+
+  const partsHtml = (eq.parts && eq.parts.length)
+    ? eq.parts.map(p => {
+        const pd = diffDays(p.nextDate);
+        const bClass = pd === null ? 'badge-gray' : (pd < 0 ? 'badge-danger' : (pd <= 14 ? 'badge-warn' : 'badge-ok'));
+        const isEditing = editingPartId === p.id;
+        return `
+          <div class="part-row">
+            <div>
+              <div class="part-name">
+                <span>${escapeHtml(p.name)}</span>
+                <span class="badge ${bClass}">${formatDday(pd)}</span>
+              </div>
+              <div class="part-meta">교체주기 ${escapeHtml(p.cycleMonths)}개월 · 다음 예정일 ${escapeHtml(p.nextDate || '-')}</div>
+            </div>
+            <div class="part-actions">
+              <button type="button" class="btn btn-ok-soft btn-xs" data-part-done="${escapeHtml(p.id)}">오늘 교체</button>
+              <button type="button" class="btn btn-secondary btn-xs" data-part-edit="${escapeHtml(p.id)}">${isEditing ? '닫기' : '수정'}</button>
+              <button type="button" class="btn btn-danger-soft btn-xs" data-part-del="${escapeHtml(p.id)}">삭제</button>
+            </div>
+            ${isEditing ? `
+              <form class="inline-edit-box" data-part-edit-form="${escapeHtml(p.id)}">
+                <div class="part-init-grid">
+                  <input name="name" class="input" value="${escapeHtml(p.name)}" required placeholder="부속명">
+                  <input name="cycleMonths" class="input" type="number" min="1" value="${escapeHtml(p.cycleMonths)}" required placeholder="개월">
+                  <input name="nextDate" class="input" type="date" value="${escapeHtml(p.nextDate || '')}" required>
+                </div>
+                <div style="display:flex;justify-content:flex-end;gap:6px;">
+                  <button type="submit" class="btn btn-primary btn-xs">저장</button>
+                </div>
+              </form>
+            ` : ''}
+          </div>
+        `;
+      }).join('')
+    : `<div style="font-size:13px; color:var(--text-muted);">등록된 부속 교체 주기가 없습니다.</div>`;
+
+  const logsHtml = (eq.logs && eq.logs.length)
+    ? eq.logs.map(l => {
+        const tClass = l.type === '점검' ? 'badge-primary' : (l.type === '수리' ? 'badge-warn' : (l.type === '부속교체' ? 'badge-ok' : 'badge-gray'));
+        const rBadge = (l.result && l.result !== '해당없음')
+          ? `<span class="badge ${l.result === '적합' ? 'badge-ok' : 'badge-danger'}">${escapeHtml(l.result)}</span>` : '';
+        const isEditing = editingLogId === l.id;
+        return `
+          <div class="tl-item">
+            <div class="tl-date">${escapeHtml(l.date)}</div>
+            <div>
+              <div class="tl-head">
+                <div class="tl-badges">
+                  <span class="badge ${tClass}">${escapeHtml(l.type)}</span>
+                  ${rBadge}
+                </div>
+                <div class="tl-actions">
+                  <button type="button" class="btn btn-secondary btn-xs" data-log-edit="${escapeHtml(l.id)}">${isEditing ? '닫기' : '수정'}</button>
+                  <button type="button" class="btn btn-danger-soft btn-xs" data-log-del="${escapeHtml(l.id)}">삭제</button>
+                </div>
+              </div>
+              ${isEditing ? `
+                <form class="inline-edit-box" data-log-edit-form="${escapeHtml(l.id)}">
+                  <div class="form-grid">
+                    <select name="type" class="select">
+                      ${['점검','수리','부속교체','메모'].map(t => `<option value="${t}" ${l.type===t?'selected':''}>${t}</option>`).join('')}
+                    </select>
+                    <select name="result" class="select">
+                      ${['적합','부적합','해당없음'].map(r => `<option value="${r}" ${l.result===r?'selected':''}>${r}</option>`).join('')}
+                    </select>
+                    <input name="date" type="date" class="input" value="${escapeHtml(l.date)}" required>
+                    <input name="value" class="input" value="${escapeHtml(l.value || '')}" placeholder="측정값 / 작업항목">
+                  </div>
+                  <textarea name="note" class="textarea" rows="2" required>${escapeHtml(l.note || '')}</textarea>
+                  <div style="display:flex;justify-content:flex-end;gap:6px;">
+                    <button type="submit" class="btn btn-primary btn-xs">이력 수정 저장</button>
+                  </div>
+                </form>
+              ` : `
+                <div class="tl-body">${escapeHtml(l.note)}</div>
+                ${l.value ? `<div class="tl-sub">측정/항목: ${escapeHtml(l.value)}</div>` : ''}
+              `}
+            </div>
+          </div>
+        `;
+      }).join('')
+    : `<div style="font-size:13px; color:var(--text-muted);">아직 기록된 이력이 없습니다.</div>`;
+
+  const partOptions = (eq.parts || []).map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} 교체일 갱신 (+${p.cycleMonths}개월)</option>`).join('');
+  const cycleMonths = CYCLE_MONTHS[eq.cycle] || 6;
+
+  container.innerHTML = `
+    <div class="detail-hero">
+      <div>
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <span class="equip-code">${escapeHtml(eq.id)}</span>
+          <span class="badge ${eq.perfTarget === '대상' ? 'badge-primary' : 'badge-gray'}">성능점검 ${escapeHtml(eq.perfTarget)}</span>
+          <span class="badge ${checkDays !== null && checkDays <= 7 ? (checkDays < 0 ? 'badge-danger' : 'badge-warn') : 'badge-ok'}">다음 점검 ${formatDday(checkDays)}</span>
+        </div>
+        <h1 class="page-title">${escapeHtml(eq.name)}</h1>
+        <p class="page-desc">${escapeHtml(eq.building)} · ${escapeHtml(eq.floor)} · ${escapeHtml(eq.location)} · ${escapeHtml(CAT_LABEL[eq.cat] || eq.cat)}</p>
+      </div>
+      <div class="detail-hero-actions">
+        <button type="button" class="btn btn-soft btn-sm" id="btnOpenEquipInventory">개별 현황표</button>
+        <button type="button" class="btn btn-primary btn-sm" id="btnOpenEquipChecklist">개별 점검표</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btnShowEquipQr">QR 라벨</button>
+        <button type="button" class="btn btn-danger-soft btn-sm" id="btnDeleteEquip">장비 삭제</button>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div style="display:flex;flex-direction:column;gap:16px;">
+        <div class="card">
+          <div class="section-title">
+            <span>명판 · 현장 사진 갤러리 (${(eq.photoDataUrl ? 1 : 0) + (Array.isArray(eq.photos) ? eq.photos.length : 0)}장)</span>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <label class="btn btn-soft btn-xs" style="cursor:pointer;">
+                <span>명판 카메라</span>
+                <input type="file" id="detailPhotoCamera" accept="image/*" capture="environment" style="display:none;">
+              </label>
+              <label class="btn btn-secondary btn-xs" style="cursor:pointer;">
+                <span>현장사진 추가(여러장)</span>
+                <input type="file" id="detailPhotoGallery" accept="image/*" multiple style="display:none;">
+              </label>
+              ${eq.photoDataUrl ? `<button type="button" class="btn btn-danger-soft btn-xs" id="btnDelDetailPhoto">대표삭제</button>` : ''}
+            </div>
+          </div>
+          ${eq.photoDataUrl
+            ? `<img src="${eq.photoDataUrl}" class="detail-photo" id="detailPhotoImg" alt="장비 명판 사진" title="클릭하여 크게 보기" style="margin-bottom:10px;"><div id="detailPhotoFallback" class="scan-preview-fallback" style="display:none;margin-bottom:10px;">명판 파일이 저장되어 있습니다. (HEIC/HEIF 형식)</div>`
+            : ''}
+          ${(Array.isArray(eq.photos) && eq.photos.length) ? `
+            <div class="photo-gallery-grid">
+              ${eq.photos.map(ph => `
+                <div class="photo-thumb-card">
+                  <img src="${ph.dataUrl}" class="photo-thumb-img" title="클릭하여 크게 보기" alt="${escapeHtml(ph.caption || '현장사진')}">
+                  <div class="photo-thumb-foot">
+                    <span class="photo-thumb-cap">${escapeHtml(ph.caption || ph.takenAt || '현장사진')}</span>
+                    <button type="button" class="photo-thumb-del" data-del-eq-photo="${escapeHtml(ph.id)}" title="삭제">&times;</button>
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : (!eq.photoDataUrl ? `<div style="font-size:12.5px;color:var(--text-muted);">등록된 사진이 없습니다. 명판이나 현장 전경·배관 사진을 여러 장 올려두면 현황 도면과 함께 연동됩니다.</div>` : '')}
+        </div>
+
+        <form id="editSpecForm" class="card">
+          <h2 class="section-title">
+            <span>기본 정보 · 현황표 양식 수정</span>
+            <span class="badge badge-primary">[별지 제1호서식]</span>
+          </h2>
+          <div class="form-grid">
+            <div class="field full">
+              <label>설비명</label>
+              <input name="name" class="input" value="${escapeHtml(eq.name)}" required>
+            </div>
+            <div class="field">
+              <label>건물 (동)</label>
+              <input name="building" class="input" list="buildingSuggestions" value="${escapeHtml(eq.building)}">
+            </div>
+            <div class="field">
+              <label>층</label>
+              <input name="floor" class="input" list="floorSuggestions" value="${escapeHtml(eq.floor)}">
+            </div>
+            <div class="field">
+              <label>설비 분류 (별표 1)</label>
+              <select name="cat" class="select">
+                ${buildCategoryOptionsHtml(eq.cat)}
+              </select>
+            </div>
+            <div class="field">
+              <label>설치 위치</label>
+              <input name="location" class="input" value="${escapeHtml(eq.location)}">
+            </div>
+            <div class="field">
+              <label>제조년월</label>
+              <input name="mfgDate" class="input" value="${escapeHtml(eq.mfgDate || '')}">
+            </div>
+            <div class="field">
+              <label>수량</label>
+              <input name="qty" type="number" min="1" class="input" value="${escapeHtml(eq.qty || 1)}">
+            </div>
+            <div class="field">
+              <label>점검 주기</label>
+              <select name="cycle" class="select">
+                ${['반기 1회','분기 1회','월 1회','연 1회'].map(c => `<option value="${c}" ${eq.cycle===c?'selected':''}>${c}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label>다음 점검 예정일</label>
+              <input name="nextCheckDate" type="date" class="input" value="${escapeHtml(eq.nextCheckDate || '')}">
+            </div>
+            <div class="field">
+              <label>성능점검 대상</label>
+              <select name="perfTarget" class="select">
+                ${['대상','비대상','확인필요'].map(v => `<option value="${v}" ${eq.perfTarget===v?'selected':''}>${v}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label>근거/비고</label>
+              <input name="ref" class="input" value="${escapeHtml(eq.ref || '')}">
+            </div>
+          </div>
+          <div id="detailDesignSpecMount" style="margin-top:14px;"></div>
+          <div style="display:flex;justify-content:flex-end;margin-top:14px;">
+            <button type="submit" class="btn btn-primary btn-sm">제원 · 현황표 저장</button>
+          </div>
+        </form>
+
+        <div class="card">
+          <h2 class="section-title">부속 교체 주기 (D-day 관리)</h2>
+          <div>${partsHtml}</div>
+          <form id="addPartForm" class="part-add-grid">
+            <div class="field">
+              <label>부속명</label>
+              <input name="pName" class="input" placeholder="예: 베어링" required>
+            </div>
+            <div class="field">
+              <label>주기(월)</label>
+              <input name="pCycle" class="input" type="number" min="1" value="12" required>
+            </div>
+            <div class="field">
+              <label>다음 교체일</label>
+              <input name="pNext" class="input" type="date" value="${dateISO(90)}" required>
+            </div>
+            <button type="submit" class="btn btn-secondary btn-sm" style="height:38px;">추가</button>
+          </form>
+        </div>
+      </div>
+
+      <div style="display:flex;flex-direction:column;gap:16px;">
+        <form id="addLogForm" class="card">
+          <h2 class="section-title">새 이력 주석 추가</h2>
+          <div class="form-grid">
+            <div class="field">
+              <label>구분</label>
+              <select name="type" id="logTypeSelect" class="select">
+                <option value="점검">점검</option>
+                <option value="수리">수리</option>
+                <option value="부속교체">부속교체</option>
+                <option value="메모">메모</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>점검 결과</label>
+              <select name="result" id="logResultSelect" class="select">
+                <option value="적합">적합</option>
+                <option value="부적합">부적합</option>
+                <option value="해당없음">해당없음</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>일자</label>
+              <input name="date" type="date" class="input" value="${dateISO(0)}" required>
+            </div>
+            <div class="field">
+              <label>측정값 / 작업항목</label>
+              <input name="value" class="input" placeholder="예: 전류 21A / 압력 5.6bar">
+            </div>
+            <div class="field full" id="autoNextCheckWrap">
+              <label class="check-row">
+                <input type="checkbox" name="autoUpdateNextCheck" checked>
+                <span>점검 주기(${escapeHtml(eq.cycle)}, +${cycleMonths}개월)에 맞춰 다음 점검 예정일 자동 갱신</span>
+              </label>
+            </div>
+            <div class="field full" id="partUpdateWrap" style="display:none;">
+              <label>연동할 부속 교체일 자동 갱신 (선택)</label>
+              <select name="updatePartId" class="select">
+                <option value="">갱신 안 함</option>
+                ${partOptions}
+              </select>
+            </div>
+            <div class="field full">
+              <label>상세 내용 / 주석 *</label>
+              <textarea name="note" class="textarea" rows="3" required placeholder="현장에서 확인한 상태, 조치 사항, 다음 점검 유의사항을 기록하세요."></textarea>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:12px;">
+            <button type="submit" class="btn btn-primary btn-sm">타임라인에 추가</button>
+          </div>
+        </form>
+
+        <div class="card">
+          <h2 class="section-title">점검 · 수리 · 부속교체 타임라인 (${eq.logs.length}건)</h2>
+          <div class="timeline">${logsHtml}</div>
+        </div>
+      </div>
+    </div>
+  `;
+
+  // Individual Inventory, Checklist & QR Modal triggers
+  document.getElementById('btnOpenEquipInventory').addEventListener('click', () => {
+    currentReport = 'inventory';
+    currentInventoryScope = `equip:${eq.id}`;
+    document.querySelectorAll('[data-report]').forEach(b => b.classList.toggle('active', b.dataset.report === 'inventory'));
+    switchView('report');
+  });
+  document.getElementById('btnOpenEquipChecklist').addEventListener('click', () => {
+    currentReport = 'checklist';
+    currentChecklistScope = `equip:${eq.id}`;
+    document.querySelectorAll('[data-report]').forEach(b => b.classList.toggle('active', b.dataset.report === 'checklist'));
+    switchView('report');
+  });
+  document.getElementById('btnShowEquipQr').addEventListener('click', () => openQrLabelModal(eq));
+
+  // Detail Photo (Camera, Gallery & Fullscreen Lightbox)
+  const detailImg = document.getElementById('detailPhotoImg');
+  if (detailImg) {
+    detailImg.addEventListener('error', () => {
+      detailImg.style.display = 'none';
+      const fb = document.getElementById('detailPhotoFallback');
+      if (fb) fb.style.display = 'block';
+    });
+    detailImg.addEventListener('click', () => {
+      openAppLightbox(eq.photoDataUrl, `${eq.name} · 대표 명판`);
+    });
+  }
+  container.querySelectorAll('.photo-thumb-img').forEach(img => {
+    img.addEventListener('click', () => {
+      openAppLightbox(img.src, `${eq.name} · ${img.alt || '현장사진'}`);
+    });
+  });
+  const handleDetailPhotoChange = async ev => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    try {
+      eq.photoDataUrl = await compressImageFile(file);
+      await persistDB();
+      renderDetail();
+      showToast('명판 사진이 저장되었습니다.');
+    } catch (_) {
+      showToast('이미지를 처리하지 못했습니다.');
+    }
+  };
+  document.getElementById('detailPhotoCamera').addEventListener('change', handleDetailPhotoChange);
+  document.getElementById('detailPhotoGallery').addEventListener('change', async ev => {
+    const files = Array.from(ev.target.files || []);
+    if (!files.length) return;
+    ev.target.value = '';
+    if (!Array.isArray(eq.photos)) eq.photos = [];
+    let added = 0;
+    for (const f of files) {
+      try {
+        const dataUrl = await compressImageFile(f);
+        if (!eq.photoDataUrl && added === 0 && files.length === 1) {
+          eq.photoDataUrl = dataUrl;
+        } else {
+          eq.photos.unshift({
+            id: 'ph_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+            caption: f.name.replace(/\.[^.]+$/, '').slice(0, 18) || '현장사진',
+            takenAt: dateISO(0),
+            dataUrl
+          });
+        }
+        added++;
+      } catch (_) {}
+    }
+    if (added > 0) {
+      await persistDB();
+      renderDetail();
+      showToast(`사진 ${added}장이 저장되었습니다.`);
+    } else {
+      showToast('이미지를 처리하지 못했습니다.');
+    }
+  });
+  container.querySelectorAll('[data-del-eq-photo]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      eq.photos = (eq.photos || []).filter(p => p.id !== btn.dataset.delEqPhoto);
+      await persistDB();
+      renderDetail();
+      showToast('현장 사진을 삭제했습니다.');
+    });
+  });
+  const delPhotoBtn = document.getElementById('btnDelDetailPhoto');
+  if (delPhotoBtn) {
+    delPhotoBtn.addEventListener('click', () => {
+      openConfirm({
+        title: '명판 사진 삭제',
+        desc: '이 장비에 첨부된 명판 사진을 삭제할까요?',
+        okText: '삭제',
+        onOk: async () => {
+          eq.photoDataUrl = '';
+          await persistDB();
+          renderDetail();
+          showToast('명판 사진을 삭제했습니다.');
+        }
+      });
+    });
+  }
+
+  // Mount statutory Form 1 table editor inside Detail Edit Spec Form
+  const detailSpecEditor = mountDesignSpecEditor({
+    container: document.getElementById('detailDesignSpecMount'),
+    catCode: eq.cat,
+    spec: JSON.parse(JSON.stringify(eq.inventorySpec || {})),
+    basicValues: eq,
+    headerMeta: { code: eq.id, location: eq.location || `${eq.building} ${eq.floor}` }
+  });
+  const detailCatSelect = document.querySelector('#editSpecForm select[name="cat"]');
+  if (detailCatSelect && detailSpecEditor) {
+    detailCatSelect.addEventListener('change', () => detailSpecEditor.setCat(detailCatSelect.value));
+  }
+
+  // Edit Spec
+  document.getElementById('editSpecForm').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    eq.name = fd.get('name').trim();
+    eq.building = fd.get('building').trim() || (db.buildings[0] ? db.buildings[0].name : '본관');
+    eq.floor = fd.get('floor').trim() || 'B1';
+    eq.cat = fd.get('cat');
+    eq.location = fd.get('location').trim();
+    eq.mfgDate = fd.get('mfgDate').trim();
+    eq.qty = Number(fd.get('qty')) || 1;
+    eq.cycle = fd.get('cycle');
+    eq.nextCheckDate = fd.get('nextCheckDate');
+    eq.perfTarget = fd.get('perfTarget');
+    eq.ref = fd.get('ref').trim();
+    if (detailSpecEditor) {
+      const basic = detailSpecEditor.extractBasicFields();
+      eq.maker = basic.maker;
+      eq.model = basic.model;
+      eq.capacity = basic.capacity;
+      eq.power = basic.power;
+      eq.inventorySpec = detailSpecEditor.getSpec();
+    }
+    ensureBuildingInSite(db, eq.building);
+    (db.drawings || []).forEach(d => {
+      (d.pins || []).forEach(p => {
+        if (p.equipId === eq.id) {
+          p.label = eq.name;
+          p.cat = eq.cat;
+        }
+      });
+    });
+    await persistDB();
+    populateBuildingSuggestions();
+    renderKPIs();
+    renderDetail();
+    showToast('장비 제원 및 현황표 설계값이 저장되었습니다.');
+  });
+
+  // Add Part
+  document.getElementById('addPartForm').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    if (!eq.parts) eq.parts = [];
+    eq.parts.push({
+      id: 'p_' + Date.now(),
+      name: fd.get('pName').trim(),
+      cycleMonths: Number(fd.get('pCycle')) || 12,
+      nextDate: fd.get('pNext')
+    });
+    await persistDB();
+    renderKPIs();
+    renderDetail();
+    showToast('부속 교체 주기가 추가되었습니다.');
+  });
+
+  // Part actions
+  container.querySelectorAll('[data-part-done]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const part = (eq.parts || []).find(p => p.id === btn.dataset.partDone);
+      if (!part) return;
+      const today = dateISO(0);
+      const nextDate = addMonthsISO(today, part.cycleMonths || 12);
+      openConfirm({
+        title: '부속 교체 완료 처리',
+        desc: `"${part.name}" 교체를 오늘(${today}) 완료 처리하고, 다음 교체 예정일을 ${nextDate}로 갱신하며 타임라인에 기록할까요?`,
+        okText: '교체 완료 반영',
+        okStyle: 'btn-primary',
+        onOk: async () => {
+          part.nextDate = nextDate;
+          eq.logs.unshift({
+            id: 'l_' + Date.now(),
+            date: today,
+            type: '부속교체',
+            result: '해당없음',
+            value: `${part.name} 교체`,
+            note: `${part.name} 정기 교체 완료 (다음 예정일: ${nextDate})`
+          });
+          eq.logs = sortLogs(eq.logs);
+          await persistDB();
+          renderKPIs();
+          renderDetail();
+          showToast(`${part.name} 교체 완료 및 예정일이 갱신되었습니다.`);
+        }
+      });
+    });
+  });
+
+  container.querySelectorAll('[data-part-edit]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      editingPartId = (editingPartId === btn.dataset.partEdit) ? null : btn.dataset.partEdit;
+      renderDetail();
+    });
+  });
+
+  container.querySelectorAll('[data-part-edit-form]').forEach(form => {
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const part = (eq.parts || []).find(p => p.id === form.dataset.partEditForm);
+      if (!part) return;
+      const fd = new FormData(form);
+      part.name = fd.get('name').trim();
+      part.cycleMonths = Number(fd.get('cycleMonths')) || 12;
+      part.nextDate = fd.get('nextDate');
+      editingPartId = null;
+      await persistDB();
+      renderKPIs();
+      renderDetail();
+      showToast('부속 정보가 수정되었습니다.');
+    });
+  });
+
+  container.querySelectorAll('[data-part-del]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const part = (eq.parts || []).find(p => p.id === btn.dataset.partDel);
+      if (!part) return;
+      openConfirm({
+        title: '부속 항목 삭제',
+        desc: `"${part.name}" 교체 주기 항목을 삭제할까요?`,
+        okText: '삭제',
+        onOk: async () => {
+          eq.parts = eq.parts.filter(p => p.id !== part.id);
+          if (editingPartId === part.id) editingPartId = null;
+          await persistDB();
+          renderKPIs();
+          renderDetail();
+          showToast('부속 항목을 삭제했습니다.');
+        }
+      });
+    });
+  });
+
+  // Log form toggles
+  const logTypeSel = document.getElementById('logTypeSelect');
+  const logResSel = document.getElementById('logResultSelect');
+  const autoNextWrap = document.getElementById('autoNextCheckWrap');
+  const partWrap = document.getElementById('partUpdateWrap');
+  logTypeSel.addEventListener('change', () => {
+    const val = logTypeSel.value;
+    autoNextWrap.style.display = val === '점검' ? 'flex' : 'none';
+    partWrap.style.display = val === '부속교체' ? 'flex' : 'none';
+    if (val === '메모' || val === '부속교체') logResSel.value = '해당없음';
+    else if (val === '점검' && logResSel.value === '해당없음') logResSel.value = '적합';
+  });
+
+  // Log Add
+  document.getElementById('addLogForm').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const log = {
+      id: 'l_' + Date.now(),
+      date: fd.get('date'),
+      type: fd.get('type'),
+      result: fd.get('result'),
+      value: fd.get('value').trim(),
+      note: fd.get('note').trim()
+    };
+    if (!eq.logs) eq.logs = [];
+    eq.logs.push(log);
+    eq.logs = sortLogs(eq.logs);
+
+    if (log.type === '점검' && fd.get('autoUpdateNextCheck')) {
+      eq.nextCheckDate = addMonthsISO(log.date, CYCLE_MONTHS[eq.cycle] || 6);
+    }
+    const upId = fd.get('updatePartId');
+    if (log.type === '부속교체' && upId && eq.parts) {
+      const part = eq.parts.find(p => p.id === upId);
+      if (part) part.nextDate = addMonthsISO(log.date, Number(part.cycleMonths) || 12);
+    }
+
+    await persistDB();
+    renderKPIs();
+    renderDetail();
+    showToast('새 이력 주석이 추가되었습니다.');
+  });
+
+  // Log Edit & Delete
+  container.querySelectorAll('[data-log-edit]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      editingLogId = (editingLogId === btn.dataset.logEdit) ? null : btn.dataset.logEdit;
+      renderDetail();
+    });
+  });
+
+  container.querySelectorAll('[data-log-edit-form]').forEach(form => {
+    form.addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const log = (eq.logs || []).find(l => l.id === form.dataset.logEditForm);
+      if (!log) return;
+      const fd = new FormData(form);
+      log.type = fd.get('type');
+      log.result = fd.get('result');
+      log.date = fd.get('date');
+      log.value = fd.get('value').trim();
+      log.note = fd.get('note').trim();
+      eq.logs = sortLogs(eq.logs);
+      editingLogId = null;
+      await persistDB();
+      renderKPIs();
+      renderDetail();
+      showToast('이력이 수정되었습니다.');
+    });
+  });
+
+  container.querySelectorAll('[data-log-del]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const log = (eq.logs || []).find(l => l.id === btn.dataset.logDel);
+      if (!log) return;
+      openConfirm({
+        title: '이력 삭제',
+        desc: `${log.date} [${log.type}] 이력을 삭제할까요?`,
+        okText: '삭제',
+        onOk: async () => {
+          eq.logs = eq.logs.filter(l => l.id !== log.id);
+          if (editingLogId === log.id) editingLogId = null;
+          await persistDB();
+          renderKPIs();
+          renderDetail();
+          showToast('이력을 삭제했습니다.');
+        }
+      });
+    });
+  });
+
+  // Delete Equipment
+  document.getElementById('btnDeleteEquip').addEventListener('click', () => {
+    openConfirm({
+      title: '장비 삭제 확인',
+      desc: `[${eq.id}] ${eq.name} 장비와 연결된 모든 이력(${eq.logs.length}건)·부속(${eq.parts.length}건)을 삭제합니다. 계속할까요?`,
+      okText: '영구 삭제',
+      onOk: async () => {
+        db.equipments = db.equipments.filter(e => e.id !== eq.id);
+        (db.drawings || []).forEach(d => {
+          if (Array.isArray(d.pins)) {
+            d.pins = d.pins.filter(p => p.equipId !== eq.id);
+          }
+        });
+        selectedId = db.equipments[0] ? db.equipments[0].id : null;
+        await persistDB();
+        renderKPIs();
+        switchView('dashboard');
+        showToast('장비와 연결된 도면 핀이 목록에서 삭제되었습니다.');
+      }
+    });
+  });
+}
+
+// --- Reports ---
+function populateChecklistScopeSelect(targetDb = db) {
+  const sel = document.getElementById('repChecklistScope');
+  if (!sel) return;
+  const equipOpts = targetDb.equipments.map(e =>
+    `<option value="equip:${escapeHtml(e.id)}">${escapeHtml(e.id)} · ${escapeHtml(e.name)}</option>`
+  ).join('');
+  const blankOpts = Object.entries(FORM2_TEMPLATES).map(([code, tpl]) =>
+    `<option value="blank:${code}">${tpl.pageNo}쪽 · ${escapeHtml(tpl.title)} (빈 서식)</option>`
+  ).join('');
+
+  sel.innerHTML = `
+    <optgroup label="통합 출력">
+      <option value="all">전체 통합 (1쪽 총괄표 + 등록 장비 ${targetDb.equipments.length}대 개별)</option>
+      <option value="cover">1쪽 대상 점검표(총괄표)만 출력</option>
+    </optgroup>
+    <optgroup label="등록 장비별 개별 점검표 (직접 체크·인쇄)">
+      ${equipOpts || '<option value="cover" disabled>등록된 장비 없음</option>'}
+    </optgroup>
+    <optgroup label="설비별 빈 서식 (현장 수기 점검용 28종)">
+      ${blankOpts}
+    </optgroup>
+  `;
+  const validValues = new Set(Array.from(sel.options).map(o => o.value));
+  if (!validValues.has(currentChecklistScope)) currentChecklistScope = 'all';
+  sel.value = currentChecklistScope;
+}
+
+function bindForm2InteractiveEvents(sheet) {
+  const pKey = getPeriodKey(currentReportYear, currentHalf);
+  const ensureDraft = eq => {
+    if (!eq.checklists || typeof eq.checklists !== 'object') eq.checklists = {};
+    if (!eq.checklists[pKey]) {
+      eq.checklists[pKey] = {
+        date: document.getElementById('repBaseDate').value || dateISO(0),
+        inspector: document.getElementById('repInspector').value || '',
+        items: {}
+      };
+    }
+    if (!eq.checklists[pKey].items) eq.checklists[pKey].items = {};
+    return eq.checklists[pKey];
+  };
+
+  // 점검주기(일일/주간/월간/분기/반기) 클릭 토글
+  sheet.querySelectorAll('[data-f2-cycle]').forEach(td => {
+    td.addEventListener('click', () => {
+      const eq = db.equipments.find(e => e.id === td.dataset.f2Cycle);
+      if (!eq) return;
+      const idx = td.dataset.idx;
+      const val = td.dataset.val;
+      const draft = ensureDraft(eq);
+      if (!draft.items[idx]) draft.items[idx] = {};
+      draft.items[idx].cycle = (draft.items[idx].cycle === val) ? '' : val;
+      const row = td.parentElement;
+      row.querySelectorAll('[data-f2-cycle]').forEach(cell => {
+        cell.textContent = (cell.dataset.val === draft.items[idx].cycle) ? 'v' : '';
+      });
+    });
+  });
+
+  // 점검결과 클릭 순환 ('' -> '○' -> '×' -> '/' -> '')
+  const cycleRes = ['', '○', '×', '/'];
+  sheet.querySelectorAll('[data-f2-result]').forEach(td => {
+    td.addEventListener('click', () => {
+      const eq = db.equipments.find(e => e.id === td.dataset.f2Result);
+      if (!eq) return;
+      const idx = td.dataset.idx;
+      const draft = ensureDraft(eq);
+      if (!draft.items[idx]) draft.items[idx] = {};
+      const cur = draft.items[idx].result || '';
+      const next = cycleRes[(cycleRes.indexOf(cur) + 1) % cycleRes.length];
+      draft.items[idx].result = next;
+      td.textContent = next;
+    });
+  });
+
+  // 28쪽 중앙감시반 셀 클릭 순환
+  sheet.querySelectorAll('[data-f2-central-cell]').forEach(td => {
+    td.addEventListener('click', () => {
+      const eq = db.equipments.find(e => e.id === td.dataset.f2CentralCell);
+      if (!eq) return;
+      const idx = td.dataset.idx;
+      const cy = td.dataset.cycle;
+      const draft = ensureDraft(eq);
+      if (!draft.items[idx]) draft.items[idx] = {};
+      if (!draft.items[idx].cycles) draft.items[idx].cycles = {};
+      const cur = draft.items[idx].cycles[cy] || '';
+      const next = cycleRes[(cycleRes.indexOf(cur) + 1) % cycleRes.length];
+      draft.items[idx].cycles[cy] = next;
+      draft.items[idx].result = next;
+      td.textContent = next;
+    });
+  });
+
+  // 비고 입력
+  sheet.querySelectorAll('[data-f2-note]').forEach(inp => {
+    inp.addEventListener('input', () => {
+      const eq = db.equipments.find(e => e.id === inp.dataset.f2Note);
+      if (!eq) return;
+      const idx = inp.dataset.idx;
+      const draft = ensureDraft(eq);
+      if (!draft.items[idx]) draft.items[idx] = {};
+      draft.items[idx].note = inp.value;
+    });
+  });
+
+  // 전체 적합(○)
+  sheet.querySelectorAll('[data-f2-all-ok]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f2AllOk);
+      if (!eq) return;
+      const draft = ensureDraft(eq);
+      const pageEl = sheet.querySelector(`[data-f2-page-equip="${CSS.escape(eq.id)}"]`);
+      if (!pageEl) return;
+      pageEl.querySelectorAll('[data-f2-result]').forEach(td => {
+        const idx = td.dataset.idx;
+        if (!draft.items[idx]) draft.items[idx] = {};
+        draft.items[idx].result = '○';
+        td.textContent = '○';
+      });
+      pageEl.querySelectorAll('[data-f2-central-cell][data-cycle="반기"]').forEach(td => {
+        const idx = td.dataset.idx;
+        if (!draft.items[idx]) draft.items[idx] = {};
+        if (!draft.items[idx].cycles) draft.items[idx].cycles = {};
+        draft.items[idx].cycles['반기'] = '○';
+        draft.items[idx].result = '○';
+        td.textContent = '○';
+      });
+      showToast('모든 항목을 적합(○)으로 채웠습니다. [이 점검표 저장]을 눌러 반영하세요.');
+    });
+  });
+
+  // 체크 지우기
+  sheet.querySelectorAll('[data-f2-clear]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f2Clear);
+      if (!eq) return;
+      if (eq.checklists && eq.checklists[pKey]) delete eq.checklists[pKey];
+      renderReport();
+      showToast('해당 기간의 점검표 체크를 비웠습니다.');
+    });
+  });
+
+  // 점검표 저장 & 타임라인 연동
+  sheet.querySelectorAll('[data-f2-save]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f2Save);
+      if (!eq) return;
+      const draft = ensureDraft(eq);
+      draft.date = document.getElementById('repBaseDate').value || dateISO(0);
+      draft.inspector = document.getElementById('repInspector').value || '';
+
+      const results = Object.values(draft.items).map(v => v && v.result).filter(Boolean);
+      const failCount = results.filter(r => r === '×').length;
+      const okCount = results.filter(r => r === '○').length;
+      const summaryResult = failCount > 0 ? '부적합' : (okCount > 0 ? '적합' : '해당없음');
+      const notes = Object.values(draft.items).map(v => v && v.note).filter(Boolean);
+
+      if (!eq.logs) eq.logs = [];
+      const tag = `[별지 제2호 ${pKey}]`;
+      const existingIdx = eq.logs.findIndex(l => l.type === '점검' && (l.value || '').includes(tag));
+      const logEntry = {
+        id: existingIdx >= 0 ? eq.logs[existingIdx].id : ('l_' + Date.now()),
+        date: draft.date,
+        type: '점검',
+        result: summaryResult,
+        value: `${tag} 적합 ${okCount} / 조치필요 ${failCount}`,
+        note: notes.length ? notes.join(' · ') : `${pKey} 개별 유지관리 점검표 작성 완료`
+      };
+      if (existingIdx >= 0) eq.logs[existingIdx] = logEntry;
+      else eq.logs.unshift(logEntry);
+      eq.logs = sortLogs(eq.logs);
+
+      await persistDB();
+      renderReport();
+      showToast(`${eq.id} ${pKey} 개별 점검표가 저장되었습니다.`);
+    });
+  });
+}
+
+function populateInventoryScopeSelect(targetDb = db) {
+  const sel = document.getElementById('repInventoryScope');
+  if (!sel) return;
+  const equipOpts = targetDb.equipments.map(e =>
+    `<option value="equip:${escapeHtml(e.id)}">${escapeHtml(e.id)} · ${escapeHtml(e.name)}</option>`
+  ).join('');
+  const blankOpts = Object.entries(FORM1_TEMPLATES).map(([code, tpl]) =>
+    `<option value="blank:${code}">${tpl.pageNo}쪽 · ${escapeHtml(tpl.title)} (빈 서식)</option>`
+  ).join('');
+
+  sel.innerHTML = `
+    <optgroup label="통합 출력">
+      <option value="all">전체 통합 (1쪽 총괄표 + 등록 장비 ${targetDb.equipments.length}대 개별)</option>
+      <option value="cover">1쪽 대상 현황표(총괄표)만 출력</option>
+      <option value="summary">전체 등록 장비 요약 일람표 (가로 1장)</option>
+    </optgroup>
+    <optgroup label="등록 장비별 개별 현황표 (제원 입력·인쇄)">
+      ${equipOpts || '<option value="cover" disabled>등록된 장비 없음</option>'}
+    </optgroup>
+    <optgroup label="설비별 빈 현황표 (23종 수기 작성용)">
+      ${blankOpts}
+    </optgroup>
+  `;
+  const validValues = new Set(Array.from(sel.options).map(o => o.value));
+  if (!validValues.has(currentInventoryScope)) currentInventoryScope = 'all';
+  sel.value = currentInventoryScope;
+}
+
+function bindForm1InteractiveEvents(sheet) {
+  const ensureSpec = eq => {
+    eq.inventorySpec = ensureInventorySpec(eq.inventorySpec);
+    return eq.inventorySpec;
+  };
+
+  sheet.querySelectorAll('[data-f1-top]').forEach(el => {
+    el.addEventListener('input', () => {
+      const eq = db.equipments.find(e => e.id === el.dataset.f1Top);
+      if (!eq) return;
+      ensureSpec(eq).top[el.dataset.key] = el.value;
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-row-val]').forEach(el => {
+    el.addEventListener('input', () => {
+      const eq = db.equipments.find(e => e.id === el.dataset.f1RowVal);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      if (!spec.rows[el.dataset.idx]) spec.rows[el.dataset.idx] = {};
+      spec.rows[el.dataset.idx].val = el.value;
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-row-note]').forEach(el => {
+    el.addEventListener('input', () => {
+      const eq = db.equipments.find(e => e.id === el.dataset.f1RowNote);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      if (!spec.rows[el.dataset.idx]) spec.rows[el.dataset.idx] = {};
+      spec.rows[el.dataset.idx].note = el.value;
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-custom]').forEach(el => {
+    el.addEventListener('input', () => {
+      const eq = db.equipments.find(e => e.id === el.dataset.f1Custom);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      const cr = spec.customRows.find(r => r.id === el.dataset.cid);
+      if (cr) cr[el.dataset.field] = el.value;
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-protection]').forEach(el => {
+    el.addEventListener('input', () => {
+      const eq = db.equipments.find(e => e.id === el.dataset.f1Protection);
+      if (!eq) return;
+      ensureSpec(eq).protection = el.value;
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-add-custom]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f1AddCustom);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      const newId = 'cr_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+      spec.customRows.push({ id: newId, grp: '', label: '', unit: '', val: '', note: '' });
+      await persistDB();
+      renderReport();
+      const target = document.querySelector(`[data-f1-custom="${eq.id}"][data-cid="${newId}"][data-field="label"]`);
+      if (target) target.focus();
+      showToast('새 설계값 항목을 추가했습니다.');
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-del-custom]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f1DelCustom);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      spec.customRows = spec.customRows.filter(r => r.id !== btn.dataset.cid);
+      await persistDB();
+      renderReport();
+      showToast('추가 설계값 항목을 삭제했습니다.');
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-hide-row]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f1HideRow);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      const idx = Number(btn.dataset.idx);
+      if (!spec.hiddenRowIds.includes(idx)) spec.hiddenRowIds.push(idx);
+      await persistDB();
+      renderReport();
+      showToast('선택한 설계값 항목을 현황표에서 제외했습니다. 상단 [기본항목 복원]으로 되돌릴 수 있습니다.');
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-hide-top]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f1HideTop);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      const key = btn.dataset.key;
+      if (!spec.hiddenTopKeys.includes(key)) spec.hiddenTopKeys.push(key);
+      await persistDB();
+      renderReport();
+      showToast('선택한 상단 항목을 현황표에서 제외했습니다.');
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-restore]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f1Restore);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      spec.hiddenRowIds = [];
+      spec.hiddenTopKeys = [];
+      await persistDB();
+      renderReport();
+      showToast('제외했던 기본 법정 항목을 모두 복원했습니다.');
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-check]').forEach(chip => {
+    chip.addEventListener('click', () => {
+      const eq = db.equipments.find(e => e.id === chip.dataset.f1Check);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      const key = chip.dataset.key;
+      const opt = chip.dataset.opt;
+      const arr = Array.isArray(spec.checks[key]) ? spec.checks[key].slice() : [];
+      const pos = arr.indexOf(opt);
+      if (pos >= 0) arr.splice(pos, 1);
+      else arr.push(opt);
+      spec.checks[key] = arr;
+      const isChecked = arr.includes(opt);
+      chip.innerHTML = `${isChecked ? '[ v ]' : '[ &nbsp;&nbsp; ]'} ${escapeHtml(opt)}`;
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-save]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f1Save);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      spec.date = document.getElementById('repBaseDate').value || dateISO(0);
+      spec.inspector = document.getElementById('repInspector').value || '';
+      spec.customRows = spec.customRows.filter(r => (r.label || '').trim() || (r.val || '').trim() || (r.note || '').trim());
+      if (spec.top.maker) eq.maker = spec.top.maker;
+      if (spec.top.model) eq.model = spec.top.model;
+      if (spec.top.capacity) eq.capacity = spec.top.capacity;
+      if (spec.top.power) eq.power = spec.top.power;
+      await persistDB();
+      renderReport();
+      showToast(`${eq.id} 개별 현황표 제원·설계값이 저장되었습니다.`);
+    });
+  });
+}
+
+function populateReportBuildingFilter() {
+  const sel = document.getElementById('repBuildingFilter');
+  if (!sel) return;
+  const bldSet = new Set((db.buildings || []).map(b => b.name));
+  db.equipments.forEach(e => { if (e.building) bldSet.add(e.building); });
+  sel.innerHTML = `<option value="">전체 동 통합 (${bldSet.size}동)</option>` +
+    Array.from(bldSet).map(b => `<option value="${escapeHtml(b)}">${escapeHtml(b)}만 출력</option>`).join('');
+  sel.value = bldSet.has(reportBuildingFilter) ? reportBuildingFilter : '';
+  reportBuildingFilter = sel.value;
+}
+
+function renderReport() {
+  populateReportYears();
+  populateReportBuildingFilter();
+  const reportDb = reportBuildingFilter
+    ? { ...db, equipments: db.equipments.filter(e => (e.building || '본관') === reportBuildingFilter) }
+    : db;
+  populateInventoryScopeSelect(reportDb);
+  populateChecklistScopeSelect(reportDb);
+  const baseFacility = document.getElementById('repFacilityName').value || 'OO빌딩';
+  const facility = reportBuildingFilter ? `${baseFacility} (${reportBuildingFilter})` : baseFacility;
+  const selectedBldObj = reportBuildingFilter
+    ? (db.buildings || []).find(b => b.name === reportBuildingFilter)
+    : null;
+  const address = (selectedBldObj && selectedBldObj.roadAddress)
+    ? selectedBldObj.roadAddress
+    : (document.getElementById('repAddress').value || '');
+  const inspector = document.getElementById('repInspector').value || '';
+  const baseDate = document.getElementById('repBaseDate').value || dateISO(0);
+  const sheet = document.getElementById('reportSheet');
+  const halfToggle = document.getElementById('halfYearToggle');
+  const invScopeSel = document.getElementById('repInventoryScope');
+  const chkScopeSel = document.getElementById('repChecklistScope');
+
+  if (currentReport === 'inventory') {
+    halfToggle.style.display = 'flex';
+    invScopeSel.style.display = 'inline-block';
+    chkScopeSel.style.display = 'none';
+    sheet.innerHTML = renderInventoryReportHtml({
+      db: reportDb, facility, address, inspector, baseDate,
+      year: currentReportYear, half: currentHalf, scope: currentInventoryScope
+    });
+    bindForm1InteractiveEvents(sheet);
+  } else if (currentReport === 'checklist') {
+    halfToggle.style.display = 'flex';
+    invScopeSel.style.display = 'none';
+    chkScopeSel.style.display = 'inline-block';
+    sheet.innerHTML = renderChecklistReportHtml({
+      db: reportDb, facility, address, inspector, baseDate,
+      year: currentReportYear, half: currentHalf, scope: currentChecklistScope
+    });
+    bindForm2InteractiveEvents(sheet);
+  } else {
+    halfToggle.style.display = 'none';
+    invScopeSel.style.display = 'none';
+    chkScopeSel.style.display = 'none';
+    sheet.innerHTML = renderQrLabelsSheetHtml({ db: reportDb, facility });
+  }
+}
+
+// --- QR Label & Scanner Modals ---
+function openQrLabelModal(eq) {
+  currentQrEquipment = eq;
+  const payload = buildEquipmentQrPayload(eq.id);
+  const svg = generateQrSvg(payload, 210);
+  document.getElementById('qrLabelTitle').textContent = `장비 QR 라벨 · ${eq.id}`;
+  document.getElementById('qrLabelBody').innerHTML = `
+    <div>${svg}</div>
+    <div style="font-size:15px;font-weight:700;">${escapeHtml(eq.name)}</div>
+    <div style="font-size:12.5px;color:var(--text-sub);">${escapeHtml(eq.location || `${eq.building} ${eq.floor}`)} · ${escapeHtml(eq.cycle)}</div>
+    <div style="font-size:11px;color:var(--text-muted);word-break:break-all;">${escapeHtml(payload)}</div>
+  `;
+  document.getElementById('qrLabelModal').classList.add('open');
+}
+
+function closeQrLabelModal() {
+  document.getElementById('qrLabelModal').classList.remove('open');
+}
+
+function openEquipmentByScannedValue(rawVal) {
+  const id = parseEquipmentIdFromQr(rawVal);
+  if (!id) return;
+  const exact = db.equipments.find(e => e.id.toLowerCase() === id.toLowerCase());
+  const partial = exact || db.equipments.find(e => e.id.toLowerCase().includes(id.toLowerCase()) || e.name.toLowerCase().includes(id.toLowerCase()));
+  if (partial) {
+    closeQrScannerModal();
+    selectedId = partial.id;
+    switchView('detail');
+    showToast(`장비 이동: ${partial.id}`);
+  } else {
+    showToast(`"${id}"와 일치하는 장비가 없습니다.`);
+  }
+}
+
+function openQrScannerModal() {
+  document.getElementById('qrManualInput').value = '';
+  document.getElementById('qrScannerModal').classList.add('open');
+  if (!qrScanner) {
+    qrScanner = new QrCameraScanner(
+      document.getElementById('qrVideo'),
+      val => openEquipmentByScannedValue(val),
+      (msg, tone) => {
+        const el = document.getElementById('qrScannerStatus');
+        el.textContent = msg;
+        el.className = 'drive-status-box' + (tone ? ' ' + tone : '');
+      }
+    );
+  }
+  qrScanner.start();
+}
+
+function closeQrScannerModal() {
+  if (qrScanner) qrScanner.stop();
+  document.getElementById('qrScannerModal').classList.remove('open');
+}
+
+// --- Settings / Backup Modal ---
+function showImportError(msg) {
+  const el = document.getElementById('importError');
+  if (!msg) { el.classList.remove('show'); el.textContent = ''; return; }
+  el.textContent = msg;
+  el.classList.add('show');
+}
+
+function clearPendingImports() {
+  pendingJsonPayload = null;
+  pendingCsvRows = null;
+  document.getElementById('jsonConfirmBox').classList.remove('show');
+  document.getElementById('csvConfirmBox').classList.remove('show');
+  document.getElementById('importJsonFile').value = '';
+  document.getElementById('importCsvFile').value = '';
+  showImportError('');
+}
+
+async function updateBackupStats() {
+  let logCount = 0;
+  let partCount = 0;
+  let totalEquips = 0;
+  const sites = (rootDB && Array.isArray(rootDB.sites)) ? rootDB.sites : [db];
+  sites.forEach(s => {
+    (s.equipments || []).forEach(e => {
+      totalEquips++;
+      logCount += Array.isArray(e.logs) ? e.logs.length : 0;
+      partCount += Array.isArray(e.parts) ? e.parts.length : 0;
+    });
+  });
+  document.getElementById('statEquipCount').textContent = totalEquips;
+  document.getElementById('statLogCount').textContent = logCount;
+  document.getElementById('statPartCount').textContent = partCount;
+  const meta = await loadBackupMeta();
+  const localMod = `기기 최종 저장: ${formatStamp(rootDB.updatedAt)} · 현장 ${sites.length}곳`;
+  document.getElementById('backupMetaText').textContent = meta.lastAt
+    ? `${localMod} · 최근 동기화/백업: ${meta.lastAction} (${formatStamp(meta.lastAt)})`
+    : `${localMod} · 백업/동기화 기록 없음`;
+}
+
+async function refreshAiBadge() {
+  const cfg = await loadGeminiConfig();
+  const badge = document.getElementById('aiKeyBadge');
+  const statusBox = document.getElementById('geminiStatusBox');
+  if (cfg.apiKey) {
+    badge.className = 'badge badge-ok';
+    badge.textContent = `AI 준비됨 (${cfg.model})`;
+    statusBox.className = 'drive-status-box ok';
+    statusBox.textContent = `Gemini API 키 저장됨 · 모델: ${cfg.model} (로컬 기기 전용 보관)`;
+  } else {
+    badge.className = 'badge badge-gray';
+    badge.textContent = 'API 키 미설정';
+    statusBox.className = 'drive-status-box';
+    statusBox.textContent = 'API 키가 설정되지 않았습니다. Google AI Studio에서 키를 발급받아 입력하세요.';
+  }
+  document.getElementById('btnRunAiOcr').disabled = !pendingPhotoDataUrl;
+}
+
+function setLocalFileStatus(msg, tone) {
+  const el = document.getElementById('localFileStatus');
+  el.textContent = msg;
+  el.className = 'drive-status-box' + (tone ? ' ' + tone : '');
+}
+function setDriveApiStatus(msg, tone) {
+  const el = document.getElementById('gdriveApiStatus');
+  el.textContent = msg;
+  el.className = 'drive-status-box' + (tone ? ' ' + tone : '');
+}
+
+function switchSettingsTab(tabName) {
+  document.querySelectorAll('[data-settings-tab]').forEach(b => b.classList.toggle('active', b.dataset.settingsTab === tabName));
+  document.querySelectorAll('.backup-pane').forEach(p => p.classList.toggle('active', p.id === `settingsPane-${tabName}`));
+  showImportError('');
+}
+
+async function openSettingsModal(initialTab = 'drive') {
+  clearPendingImports();
+  switchSettingsTab(initialTab);
+  const dCfg = await loadDriveConfig();
+  document.getElementById('gdriveClientId').value = dCfg.clientId;
+  document.getElementById('gdriveFileName').value = dCfg.fileName;
+  document.getElementById('chkDriveAutoSync').checked = dCfg.autoSync;
+
+  const gCfg = await loadGeminiConfig();
+  document.getElementById('geminiApiKey').value = gCfg.apiKey;
+  document.getElementById('geminiModel').value = gCfg.model;
+  await refreshAiBadge();
+  await updateBackupStats();
+
+  if (window.location.protocol === 'file:') {
+    setLocalFileStatus('안내: 현재 file:// 로 열려 브라우저 보안상 파일 연결과 PWA 기능이 제한됩니다. start-app.bat을 실행해 http://localhost:8765 로 열어주세요.', 'warn');
+  }
+  document.getElementById('settingsModal').classList.add('open');
+}
+
+function closeSettingsModal() {
+  document.getElementById('settingsModal').classList.remove('open');
+  clearPendingImports();
+}
+
+// --- Offline / Online Banner ---
+function updateNetworkBanner() {
+  document.getElementById('offlineBanner').style.display = navigator.onLine ? 'none' : 'flex';
+  if (driveSync) driveSync.emitStatus();
+}
+
+// --- Service Worker & PWA Install ---
+function initPwaLifecycle() {
+  if ('serviceWorker' in navigator && (window.location.protocol === 'https:' || window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
+  }
+
+  window.addEventListener('beforeinstallprompt', ev => {
+    ev.preventDefault();
+    deferredInstallPrompt = ev;
+    document.getElementById('btnInstallPwa').style.display = 'inline-flex';
+    document.getElementById('btnInstallPwaMobile').style.display = 'inline-flex';
+  });
+
+  window.addEventListener('appinstalled', () => {
+    deferredInstallPrompt = null;
+    document.getElementById('btnInstallPwa').style.display = 'none';
+    document.getElementById('btnInstallPwaMobile').style.display = 'none';
+    showToast('반희설비 앱이 기기에 설치되었습니다.');
+  });
+
+  const triggerInstall = async () => {
+    if (!deferredInstallPrompt) return;
+    deferredInstallPrompt.prompt();
+    const res = await deferredInstallPrompt.userChoice;
+    if (res && res.outcome === 'accepted') showToast('앱 설치를 시작합니다.');
+    deferredInstallPrompt = null;
+    document.getElementById('btnInstallPwa').style.display = 'none';
+    document.getElementById('btnInstallPwaMobile').style.display = 'none';
+  };
+  document.getElementById('btnInstallPwa').addEventListener('click', triggerInstall);
+  document.getElementById('btnInstallPwaMobile').addEventListener('click', triggerInstall);
+}
+
+// --- Bind Static Events ---
+function bindEvents() {
+  // Nav
+  document.querySelectorAll('[data-nav]').forEach(btn => {
+    btn.addEventListener('click', () => switchView(btn.dataset.nav));
+  });
+
+  // KPI filter
+  document.querySelectorAll('[data-kpi-filter]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const target = btn.dataset.kpiFilter;
+      kpiFilter = (kpiFilter === target && target !== 'all') ? 'all' : target;
+      renderDashboard();
+    });
+  });
+
+  // Site Switcher & Multi-Site Modal
+  ['siteSwitchSide', 'siteSwitchMobile'].forEach(id => {
+    const sel = document.getElementById(id);
+    if (sel) sel.addEventListener('change', () => switchActiveSite(sel.value));
+  });
+  ['btnManageSites', 'btnManageSitesMobile'].forEach(id => {
+    const btn = document.getElementById(id);
+    if (btn) btn.addEventListener('click', openSiteModal);
+  });
+  const closeSiteModal = () => document.getElementById('siteModal').classList.remove('open');
+  document.getElementById('btnCloseSiteModal').addEventListener('click', closeSiteModal);
+  document.getElementById('siteModal').addEventListener('click', ev => { if (ev.target.id === 'siteModal') closeSiteModal(); });
+  document.getElementById('addSiteForm').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const name = document.getElementById('newSiteName').value.trim();
+    if (!name) return;
+    const newSite = createNewSite({
+      name,
+      ownerManager: document.getElementById('newSiteOwner').value.trim(),
+      roadAddress: document.getElementById('newSiteAddr').value.trim(),
+      managerName: document.getElementById('newSiteMgr').value.trim() || (db && db.managerName) || '홍길동 (기계설비유지관리자)',
+      firstBuildingName: document.getElementById('newSiteFirstBld').value.trim() || '본관'
+    });
+    rootDB.sites.push(newSite);
+    ev.target.reset();
+    document.getElementById('newSiteFirstBld').value = '본관';
+    await switchActiveSite(newSite.id);
+    closeSiteModal();
+    showToast(`새 관리현장 "${newSite.name}"을 추가하고 전환했습니다.`);
+  });
+
+  // Dashboard Filters (including Building & Grouping)
+  ['searchInput', 'filterFloor', 'filterCat'].forEach(id => {
+    document.getElementById(id).addEventListener('input', renderDashboard);
+    document.getElementById(id).addEventListener('change', renderDashboard);
+  });
+  const bldFilterEl = document.getElementById('filterBuilding');
+  if (bldFilterEl) {
+    bldFilterEl.addEventListener('change', () => {
+      buildingFilter = bldFilterEl.value;
+      renderDashboard();
+    });
+  }
+  const grpChk = document.getElementById('chkGroupByBuilding');
+  if (grpChk) {
+    grpChk.addEventListener('change', () => {
+      groupByBuilding = grpChk.checked;
+      renderDashboard();
+    });
+  }
+
+  // Code preview & Register Statutory Form 1 Table Editor
+  regSpecEditor = mountDesignSpecEditor({
+    container: document.getElementById('regDesignSpecMount'),
+    catCode: document.getElementById('regCat').value || 'PMP',
+    spec: {},
+    headerMeta: { code: '', location: document.getElementById('regLocation').value }
+  });
+  ['regBuilding', 'regFloor', 'regCat', 'regLocation'].forEach(id => {
+    const el = document.getElementById(id);
+    const syncFloorLoc = () => {
+      if (id === 'regFloor') {
+        const locEl = document.getElementById('regLocation');
+        const fl = el.value.trim();
+        if (locEl && fl && (!locEl.value.trim() || /^[A-Z0-9]+층?\s*기계실$/i.test(locEl.value.trim()))) {
+          locEl.value = `${fl} 기계실`;
+        }
+      }
+    };
+    el.addEventListener('input', () => {
+      syncFloorLoc();
+      updateCodePreview();
+    });
+    el.addEventListener('change', () => {
+      syncFloorLoc();
+      updateCodePreview();
+      if (id === 'regCat' && regSpecEditor) {
+        regSpecEditor.setCat(document.getElementById('regCat').value);
+      }
+    });
+  });
+
+  // Detail Quick-Switch Navigation
+  const detailQuickSel = document.getElementById('detailQuickSwitch');
+  if (detailQuickSel) {
+    detailQuickSel.addEventListener('change', () => {
+      if (!detailQuickSel.value) return;
+      selectedId = detailQuickSel.value;
+      editingPartId = null;
+      editingLogId = null;
+      renderDetail();
+    });
+  }
+  const jumpDetailByOffset = delta => {
+    const { ordered } = getOrderedEquipmentsForNav();
+    if (ordered.length <= 1) return;
+    const idx = ordered.findIndex(e => e.id === selectedId);
+    const nextIdx = idx + delta;
+    if (nextIdx >= 0 && nextIdx < ordered.length) {
+      selectedId = ordered[nextIdx].id;
+      editingPartId = null;
+      editingLogId = null;
+      renderDetail();
+    }
+  };
+  const btnDetailPrev = document.getElementById('btnDetailPrev');
+  const btnDetailNext = document.getElementById('btnDetailNext');
+  if (btnDetailPrev) btnDetailPrev.addEventListener('click', () => jumpDetailByOffset(-1));
+  if (btnDetailNext) btnDetailNext.addEventListener('click', () => jumpDetailByOffset(1));
+
+  // Shared Photo Lightbox
+  const btnCloseLightbox = document.getElementById('btnCloseAppLightbox');
+  const lightboxModal = document.getElementById('appLightboxModal');
+  if (btnCloseLightbox) btnCloseLightbox.addEventListener('click', closeAppLightbox);
+  if (lightboxModal) {
+    lightboxModal.addEventListener('click', ev => {
+      if (ev.target.id === 'appLightboxModal') closeAppLightbox();
+    });
+  }
+  const scanPrevImg = document.getElementById('scanPreview');
+  if (scanPrevImg) {
+    scanPrevImg.style.cursor = 'zoom-in';
+    scanPrevImg.addEventListener('click', () => {
+      if (pendingPhotoDataUrl) openAppLightbox(pendingPhotoDataUrl, '선택한 명판 미리보기');
+    });
+  }
+
+  function setScanStatus(msg, tone = '') {
+    const el = document.getElementById('scanStatus');
+    if (!msg) {
+      el.textContent = '';
+      el.className = 'scan-status';
+      return;
+    }
+    el.textContent = msg;
+    el.className = 'scan-status show' + (tone ? ' ' + tone : '');
+  }
+
+  async function runAiOcr({ autoTriggered = false } = {}) {
+    if (!pendingPhotoDataUrl) {
+      if (!autoTriggered) showToast('먼저 명판 사진을 촬영하거나 선택해 주세요.');
+      return;
+    }
+    const cfg = await loadGeminiConfig();
+    if (!cfg.apiKey) {
+      setScanStatus('사진 첨부 완료 · 이 기기에 Gemini API 키가 아직 설정되지 않았습니다. 아래 [Gemini API 키 설정]에서 키를 입력해 주세요.', 'warn');
+      if (!autoTriggered) {
+        showToast('Gemini API 키를 먼저 설정해 주세요.');
+        openSettingsModal('ai');
+      }
+      return;
+    }
+    if (!navigator.onLine) {
+      setScanStatus('오프라인 상태입니다. 사진은 첨부되었으며 제원은 아래에 직접 입력해 주세요.', 'warn');
+      return;
+    }
+    const btn = document.getElementById('btnRunAiOcr');
+    btn.disabled = true;
+    setScanStatus(`Gemini AI (${cfg.model})가 명판을 판독하는 중입니다... 잠시만 기다려 주세요.`);
+    try {
+      const res = await analyzeNameplateWithGemini({
+        apiKey: cfg.apiKey,
+        model: cfg.model,
+        dataUrl: pendingPhotoDataUrl
+      });
+      if (res.cat && CAT_LABEL[res.cat]) {
+        document.getElementById('regCat').value = res.cat;
+      }
+      if (res.name) document.getElementById('regName').value = res.name;
+      if (res.mfgDate) document.getElementById('regMfgDate').value = res.mfgDate;
+      if (res.notes) document.getElementById('regRef').value = res.notes;
+      if (regSpecEditor) {
+        regSpecEditor.applyValues({
+          cat: (res.cat && CAT_LABEL[res.cat]) ? res.cat : document.getElementById('regCat').value,
+          maker: res.maker,
+          model: res.model,
+          capacity: res.capacity,
+          power: res.power,
+          formType: res.formType,
+          maxPress: res.maxPress,
+          mfgDate: res.mfgDate,
+          ref: res.notes,
+          name: res.name,
+          specValues: res.specValues || []
+        });
+      }
+      if (res.suggestedPartName) {
+        document.getElementById('regPartName').value = res.suggestedPartName;
+        const cMonths = Number(res.suggestedPartCycleMonths) || 6;
+        document.getElementById('regPartCycle').value = cMonths;
+        document.getElementById('regPartNext').value = addMonthsISO(dateISO(0), cMonths);
+      }
+      updateCodePreview();
+      const specCnt = Array.isArray(res.specValues) ? res.specValues.length : 0;
+      setScanStatus(`AI 인식 완료: ${res.name || '설비'} (${res.maker || '-'} · ${res.model || '-'}${specCnt ? ` · 설계값 ${specCnt}건` : ''}) — 아래 현황표 양식을 확인 후 등록하세요.`, 'ok');
+      showToast('Gemini AI 명판 인식이 완료되었습니다.');
+      const regForm = document.getElementById('registerForm');
+      if (regForm && regForm.scrollIntoView) {
+        setTimeout(() => regForm.scrollIntoView({ behavior: 'smooth', block: 'start' }), 250);
+      }
+    } catch (err) {
+      setScanStatus(`AI 인식 실패: ${err.message || err}`, 'error');
+      showToast('AI 인식 오류 — 상단 오류 메시지를 확인해 주세요.');
+    } finally {
+      btn.disabled = !pendingPhotoDataUrl;
+    }
+  }
+
+  // Nameplate photo (Camera & Gallery) & Gemini AI OCR
+  const showScanPreview = (dataUrl, fileName = '') => {
+    const wrap = document.getElementById('scanPreviewWrap');
+    const img = document.getElementById('scanPreview');
+    const fb = document.getElementById('scanPreviewFallback');
+    wrap.classList.add('show');
+    fb.style.display = 'none';
+    img.style.display = 'block';
+    img.onload = () => {
+      img.style.display = 'block';
+      fb.style.display = 'none';
+    };
+    img.onerror = () => {
+      img.style.display = 'none';
+      const kb = Math.round((dataUrl.length * 3) / 4 / 1024);
+      fb.textContent = `명판 이미지 첨부 완료 (${fileName || 'HEIC/HEIF'}, 약 ${kb}KB) · 현재 브라우저는 이 포맷의 미리보기를 지원하지 않지만 AI 인식과 DB 저장은 정상 진행됩니다.`;
+      fb.style.display = 'block';
+    };
+    img.src = dataUrl;
+  };
+
+  const handleNameplateFileChange = async ev => {
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    setScanStatus('명판 이미지를 준비하는 중입니다...');
+    try {
+      pendingPhotoDataUrl = await compressImageFile(file);
+      showScanPreview(pendingPhotoDataUrl, file.name);
+      document.getElementById('btnClearPhoto').style.display = 'inline-flex';
+      document.getElementById('btnRunAiOcr').disabled = false;
+      ev.target.value = '';
+      await runAiOcr({ autoTriggered: true });
+    } catch (err) {
+      const detail = err && err.message ? ` (${err.message})` : '';
+      setScanStatus(`이미지를 불러오지 못했습니다${detail}. 다른 사진으로 시도해 주세요.`, 'error');
+    }
+  };
+  document.getElementById('nameplateCamera').addEventListener('change', handleNameplateFileChange);
+  document.getElementById('nameplateGallery').addEventListener('change', handleNameplateFileChange);
+
+  document.getElementById('btnClearPhoto').addEventListener('click', () => {
+    pendingPhotoDataUrl = '';
+    document.getElementById('nameplateCamera').value = '';
+    document.getElementById('nameplateGallery').value = '';
+    document.getElementById('scanPreviewWrap').classList.remove('show');
+    document.getElementById('btnClearPhoto').style.display = 'none';
+    document.getElementById('btnRunAiOcr').disabled = true;
+    setScanStatus('');
+  });
+
+  document.getElementById('btnOpenAiSetup').addEventListener('click', () => openSettingsModal('ai'));
+  document.getElementById('btnRunAiOcr').addEventListener('click', () => runAiOcr({ autoTriggered: false }));
+
+  // Simulation presets
+  document.querySelectorAll('[data-sim]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const preset = SIM_PRESETS[btn.dataset.sim];
+      if (!preset) return;
+      setScanStatus('명판 텍스트 분석 시뮬레이션 중...');
+      setTimeout(() => {
+        const defaultBld = (db.buildings && db.buildings[0]) ? db.buildings[0].name : preset.building;
+        document.getElementById('regBuilding').value = defaultBld;
+        document.getElementById('regFloor').value = preset.floor;
+        document.getElementById('regCat').value = preset.cat;
+        document.getElementById('regLocation').value = preset.location;
+        document.getElementById('regName').value = preset.name;
+        document.getElementById('regMfgDate').value = preset.mfgDate;
+        document.getElementById('regCycle').value = preset.cycle;
+        document.getElementById('regPerfTarget').value = preset.perfTarget;
+        document.getElementById('regRef').value = preset.ref;
+        document.getElementById('regPartName').value = preset.partName;
+        document.getElementById('regPartCycle').value = preset.partCycle;
+        document.getElementById('regPartNext').value = addMonthsISO(dateISO(0), preset.partCycle);
+        if (regSpecEditor) {
+          const simSpecs = preset.cat === 'PMP'
+            ? [{ label: '토출량', value: '1,200 LPM' }, { label: '양정', value: '65' }, { label: '회전수', value: '1750' }, { label: '모터 전압', value: '380' }]
+            : (preset.cat === 'AHU'
+              ? [{ label: '풍량', value: '28,000' }, { label: '정압', value: '450' }]
+              : [{ label: '냉수 입·출구온도', value: '12 / 7' }, { label: '냉각수 입·출구온도', value: '32 / 37' }]);
+          regSpecEditor.applyValues({
+            cat: preset.cat,
+            maker: preset.maker,
+            model: preset.model,
+            capacity: preset.capacity,
+            power: preset.power,
+            mfgDate: preset.mfgDate,
+            ref: preset.ref,
+            name: preset.name,
+            specValues: simSpecs
+          });
+        }
+        updateCodePreview();
+        setScanStatus(`예시 자동 입력 완료: ${preset.name} (${preset.maker} · ${preset.model}) — 현황표 표에 설계값이 채워졌습니다.`, 'ok');
+        showToast('예시 명판 제원이 현황표 양식에 입력되었습니다.');
+      }, 320);
+    });
+  });
+
+  // Register Submit
+  document.getElementById('regNextDate').value = dateISO(30);
+  document.getElementById('regPartNext').value = addMonthsISO(dateISO(0), 6);
+  document.getElementById('registerForm').addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const building = document.getElementById('regBuilding').value.trim() || (db.buildings[0] ? db.buildings[0].name : '본관');
+    const floor = document.getElementById('regFloor').value.trim() || 'B1';
+    const cat = document.getElementById('regCat').value;
+    const newId = generateNextCode(building, floor, cat);
+    const partName = document.getElementById('regPartName').value.trim();
+
+    const basic = regSpecEditor ? regSpecEditor.extractBasicFields() : { maker: '', model: '', capacity: '', power: '' };
+    const regSpec = regSpecEditor ? regSpecEditor.getSpec() : ensureInventorySpec({});
+
+    const newEq = {
+      id: newId,
+      building,
+      floor,
+      cat,
+      name: document.getElementById('regName').value.trim(),
+      location: document.getElementById('regLocation').value.trim() || `${floor} 기계실`,
+      maker: basic.maker,
+      model: basic.model,
+      capacity: basic.capacity,
+      power: basic.power,
+      mfgDate: document.getElementById('regMfgDate').value.trim(),
+      qty: Number(document.getElementById('regQty').value) || 1,
+      cycle: document.getElementById('regCycle').value,
+      nextCheckDate: document.getElementById('regNextDate').value,
+      perfTarget: document.getElementById('regPerfTarget').value,
+      ref: document.getElementById('regRef').value.trim(),
+      photoDataUrl: pendingPhotoDataUrl || '',
+      photos: [],
+      inventorySpec: regSpec,
+      checklists: {},
+      parts: partName ? [{
+        id: 'p_' + Date.now(),
+        name: partName,
+        cycleMonths: Number(document.getElementById('regPartCycle').value) || 6,
+        nextDate: document.getElementById('regPartNext').value || addMonthsISO(dateISO(0), 6)
+      }] : [],
+      logs: [{
+        id: 'l_' + Date.now(),
+        date: dateISO(0),
+        type: '메모',
+        result: '해당없음',
+        value: '',
+        note: '신규 설비 등록 완료'
+      }]
+    };
+
+    ensureBuildingInSite(db, building);
+    db.equipments.unshift(newEq);
+    selectedId = newId;
+    await persistDB();
+    populateBuildingSuggestions();
+    ev.target.reset();
+    if (regSpecEditor) regSpecEditor.reset(document.getElementById('regCat').value || 'PMP');
+    pendingPhotoDataUrl = '';
+    document.getElementById('nameplateCamera').value = '';
+    document.getElementById('nameplateGallery').value = '';
+    document.getElementById('scanPreviewWrap').classList.remove('show');
+    document.getElementById('btnClearPhoto').style.display = 'none';
+    document.getElementById('btnRunAiOcr').disabled = true;
+    setScanStatus('');
+    document.getElementById('regNextDate').value = dateISO(30);
+    document.getElementById('regPartNext').value = addMonthsISO(dateISO(0), 6);
+    updateCodePreview();
+    switchView('detail');
+    showToast(`${newId} 장비가 등록되었습니다.`);
+  });
+
+  // Report Controls
+  document.getElementById('repBaseDate').value = dateISO(0);
+  document.querySelectorAll('[data-report]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      currentReport = btn.dataset.report;
+      document.querySelectorAll('[data-report]').forEach(b => b.classList.toggle('active', b === btn));
+      renderReport();
+    });
+  });
+  document.querySelectorAll('[data-half]').forEach(btn => {
+    btn.classList.toggle('active', btn.dataset.half === currentHalf);
+    btn.addEventListener('click', () => {
+      currentHalf = btn.dataset.half;
+      document.querySelectorAll('[data-half]').forEach(b => b.classList.toggle('active', b === btn));
+      renderReport();
+    });
+  });
+  document.getElementById('repYear').addEventListener('change', ev => {
+    currentReportYear = Number(ev.target.value) || new Date().getFullYear();
+    renderReport();
+  });
+  document.getElementById('repInventoryScope').addEventListener('change', ev => {
+    currentInventoryScope = ev.target.value || 'all';
+    renderReport();
+  });
+  document.getElementById('repChecklistScope').addEventListener('change', ev => {
+    currentChecklistScope = ev.target.value || 'all';
+    renderReport();
+  });
+  document.getElementById('repBuildingFilter').addEventListener('change', ev => {
+    reportBuildingFilter = ev.target.value || '';
+    renderReport();
+  });
+  document.getElementById('repFacilityName').addEventListener('input', async ev => {
+    db.name = ev.target.value;
+    db.facilityMeta.facilityName = ev.target.value;
+    await persistDB();
+    renderSiteSwitchers();
+    renderReport();
+  });
+  document.getElementById('repAddress').addEventListener('input', async ev => {
+    db.roadAddress = ev.target.value;
+    db.facilityMeta.address = ev.target.value;
+    await persistDB();
+    renderReport();
+  });
+  document.getElementById('repInspector').addEventListener('input', async ev => {
+    db.managerName = ev.target.value;
+    db.facilityMeta.inspector = ev.target.value;
+    await persistDB();
+    renderReport();
+  });
+  document.getElementById('repBaseDate').addEventListener('input', renderReport);
+  document.getElementById('btnPrint').addEventListener('click', () => window.print());
+
+  // QR Modals
+  document.getElementById('btnCloseQrLabel').addEventListener('click', closeQrLabelModal);
+  document.getElementById('qrLabelModal').addEventListener('click', ev => {
+    if (ev.target.id === 'qrLabelModal') closeQrLabelModal();
+  });
+  document.getElementById('btnDownloadQrSvg').addEventListener('click', () => {
+    if (!currentQrEquipment) return;
+    const svg = generateQrSvg(buildEquipmentQrPayload(currentQrEquipment.id), 320);
+    triggerDownload(new Blob([svg], { type: 'image/svg+xml;charset=utf-8' }), `QR_${currentQrEquipment.id}.svg`);
+    showToast('QR SVG 이미지를 다운로드했습니다.');
+  });
+  document.getElementById('btnPrintQrSheet').addEventListener('click', () => {
+    closeQrLabelModal();
+    currentReport = 'qrlabels';
+    document.querySelectorAll('[data-report]').forEach(b => b.classList.toggle('active', b.dataset.report === 'qrlabels'));
+    switchView('report');
+  });
+
+  document.getElementById('btnOpenQrScanner').addEventListener('click', openQrScannerModal);
+  document.getElementById('btnCloseQrScanner').addEventListener('click', closeQrScannerModal);
+  document.getElementById('qrScannerModal').addEventListener('click', ev => {
+    if (ev.target.id === 'qrScannerModal') closeQrScannerModal();
+  });
+  document.getElementById('btnQrManualGo').addEventListener('click', () => {
+    openEquipmentByScannedValue(document.getElementById('qrManualInput').value);
+  });
+  document.getElementById('qrManualInput').addEventListener('keydown', ev => {
+    if (ev.key === 'Enter') { ev.preventDefault(); openEquipmentByScannedValue(ev.target.value); }
+  });
+
+  // Confirm Modal
+  document.getElementById('btnConfirmCancel').addEventListener('click', () => closeConfirm(true));
+  document.getElementById('btnConfirmClose').addEventListener('click', () => closeConfirm(true));
+  document.getElementById('confirmModal').addEventListener('click', ev => {
+    if (ev.target.id === 'confirmModal') closeConfirm(true);
+  });
+  document.getElementById('btnConfirmOk').addEventListener('click', () => {
+    const fn = confirmOnOk;
+    closeConfirm(false);
+    if (typeof fn === 'function') fn();
+  });
+
+  // Settings Modal Open/Close/Tabs
+  document.getElementById('btnOpenSettings').addEventListener('click', () => openSettingsModal('drive'));
+  document.getElementById('btnOpenSettingsMobile').addEventListener('click', () => openSettingsModal('drive'));
+  document.getElementById('btnSyncPill').addEventListener('click', () => openSettingsModal('drive'));
+  document.getElementById('btnCloseSettings').addEventListener('click', closeSettingsModal);
+  document.getElementById('settingsModal').addEventListener('click', ev => {
+    if (ev.target.id === 'settingsModal') closeSettingsModal();
+  });
+  document.querySelectorAll('[data-settings-tab]').forEach(btn => {
+    btn.addEventListener('click', () => switchSettingsTab(btn.dataset.settingsTab));
+  });
+
+  document.addEventListener('keydown', ev => {
+    if (ev.key !== 'Escape') return;
+    if (document.getElementById('confirmModal').classList.contains('open')) closeConfirm(true);
+    else if (document.getElementById('appLightboxModal') && document.getElementById('appLightboxModal').classList.contains('open')) closeAppLightbox();
+    else if (document.getElementById('qrScannerModal').classList.contains('open')) closeQrScannerModal();
+    else if (document.getElementById('qrLabelModal').classList.contains('open')) closeQrLabelModal();
+    else if (document.getElementById('siteModal') && document.getElementById('siteModal').classList.contains('open')) document.getElementById('siteModal').classList.remove('open');
+    else if (document.getElementById('settingsModal').classList.contains('open')) closeSettingsModal();
+  });
+
+  // Quick Reconnect Banner
+  document.getElementById('btnQuickReconnectFile').addEventListener('click', async () => {
+    const res = await driveSync.reconnectRememberedFile();
+    if (res.ok) {
+      setLocalFileStatus(res.message, 'ok');
+      document.getElementById('reconnectFileBanner').style.display = 'none';
+    } else {
+      showToast(res.message);
+      openSettingsModal('drive');
+    }
+  });
+
+  // Local Drive File Controls
+  document.getElementById('btnLinkNewLocalFile').addEventListener('click', async () => {
+    showImportError('');
+    try {
+      const res = await driveSync.createAndLinkLocalFile();
+      if (res && res.message) setLocalFileStatus(res.message, res.ok ? 'ok' : 'warn');
+    } catch (e) {
+      if (e && e.name !== 'AbortError') showImportError(explainFilePickerError(e, '파일 생성 연결'));
+    }
+  });
+
+  document.getElementById('btnLinkOpenLocalFile').addEventListener('click', async () => {
+    showImportError('');
+    try {
+      const res = await driveSync.openAndLinkLocalFile();
+      if (res && res.message) setLocalFileStatus(res.message, res.ok ? 'ok' : 'warn');
+    } catch (e) {
+      if (e && e.name !== 'AbortError') showImportError(explainFilePickerError(e, '파일 열기'));
+    }
+  });
+
+  document.getElementById('btnSaveLocalFile').addEventListener('click', async () => {
+    const res = await driveSync.saveToLocalFile(false);
+    if (res && res.message) setLocalFileStatus(res.message, res.ok ? 'ok' : 'warn');
+  });
+
+  document.getElementById('btnReloadLocalFile').addEventListener('click', () => {
+    openConfirm({
+      title: '연결된 파일에서 다시 읽기',
+      desc: `${driveSync.localFileName}의 내용으로 현재 기기 데이터를 교체할까요?`,
+      okText: '다시 읽기',
+      okStyle: 'btn-primary',
+      onOk: async () => {
+        try {
+          const res = await driveSync.readFromLocalFile();
+          if (res && res.message) setLocalFileStatus(res.message, res.ok ? 'ok' : 'warn');
+        } catch (e) {
+          showImportError(e.message || '파일 읽기 실패');
+        }
+      }
+    });
+  });
+
+  document.getElementById('chkLocalAutoSave').addEventListener('change', ev => {
+    driveSync.localAutoSave = ev.target.checked;
+  });
+
+  // Google Drive API v3 Controls
+  document.getElementById('btnSaveDriveConfig').addEventListener('click', async () => {
+    const cfg = {
+      clientId: document.getElementById('gdriveClientId').value.trim(),
+      fileName: document.getElementById('gdriveFileName').value.trim() || 'facility_db.json',
+      autoSync: document.getElementById('chkDriveAutoSync').checked
+    };
+    driveSync.driveAutoSync = cfg.autoSync;
+    driveSync.driveFileId = null;
+    await saveDriveConfig(cfg);
+    showToast('Google Drive API 설정을 저장했습니다.');
+  });
+
+  document.getElementById('chkDriveAutoSync').addEventListener('change', async ev => {
+    const cfg = await loadDriveConfig();
+    cfg.autoSync = ev.target.checked;
+    driveSync.driveAutoSync = cfg.autoSync;
+    await saveDriveConfig(cfg);
+  });
+
+  document.getElementById('btnDriveConnect').addEventListener('click', async () => {
+    showImportError('');
+    try {
+      const msg = await driveSync.connectGoogleDrive({
+        clientId: document.getElementById('gdriveClientId').value.trim(),
+        fileName: document.getElementById('gdriveFileName').value.trim() || 'facility_db.json',
+        autoSync: document.getElementById('chkDriveAutoSync').checked,
+        onProgress: m => setDriveApiStatus(m, '')
+      });
+      setDriveApiStatus(msg, 'ok');
+      showToast('Google Drive에 연결되었습니다.');
+    } catch (e) {
+      setDriveApiStatus(e.message || 'Google Drive 연결 실패', 'warn');
+    }
+  });
+
+  document.getElementById('btnDrivePush').addEventListener('click', async () => {
+    const res = await driveSync.pushToGoogleDrive(false, m => setDriveApiStatus(m, ''));
+    setDriveApiStatus(res.message, res.ok ? 'ok' : 'warn');
+  });
+
+  document.getElementById('btnDrivePull').addEventListener('click', async () => {
+    const res = await driveSync.pullFromGoogleDrive(m => setDriveApiStatus(m, ''));
+    setDriveApiStatus(res.message, res.ok ? 'ok' : 'warn');
+  });
+
+  // Gemini AI Config
+  document.getElementById('btnSaveGeminiConfig').addEventListener('click', async () => {
+    const apiKey = document.getElementById('geminiApiKey').value.trim();
+    const model = document.getElementById('geminiModel').value;
+    await saveGeminiConfig({ apiKey, model });
+    await refreshAiBadge();
+    showToast('Gemini AI 설정이 이 기기에 저장되었습니다.');
+  });
+
+  document.getElementById('btnClearGeminiKey').addEventListener('click', async () => {
+    document.getElementById('geminiApiKey').value = '';
+    const model = document.getElementById('geminiModel').value;
+    await saveGeminiConfig({ apiKey: '', model });
+    await refreshAiBadge();
+    showToast('저장된 Gemini API 키를 삭제했습니다.');
+  });
+
+  // JSON / CSV Export & Import
+  document.getElementById('btnExportJson').addEventListener('click', async () => {
+    const payload = { ...rootDB, exportedAt: new Date().toISOString() };
+    triggerDownload(new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json;charset=utf-8' }), `facility_db_${dateISO(0)}.json`);
+    await saveBackupMeta('JSON 백업 다운로드');
+    await updateBackupStats();
+    showToast('JSON 전체 백업 파일을 다운로드했습니다.');
+  });
+
+  document.getElementById('btnExportEquipCsv').addEventListener('click', async () => {
+    const headers = ['장비번호','건물','층','설비분류코드','설비분류명','세부설비명','설치위치','제조사','모델명','규격·용량','전원사양','제조년월','수량','점검주기','다음점검예정일','성능점검대상','비고'];
+    const lines = [headers.map(csvEscape).join(',')];
+    db.equipments.forEach(e => {
+      lines.push([
+        e.id, e.building, e.floor, e.cat, CAT_LABEL[e.cat] || e.cat, e.name, e.location,
+        e.maker, e.model, e.capacity, e.power, e.mfgDate, e.qty || 1,
+        e.cycle, e.nextCheckDate, e.perfTarget, e.ref
+      ].map(csvEscape).join(','));
+    });
+    triggerDownload(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' }), `equipments_${dateISO(0)}.csv`);
+    await saveBackupMeta('장비 현황 CSV 내보내기');
+    await updateBackupStats();
+    showToast('장비 현황 CSV를 내보냈습니다.');
+  });
+
+  document.getElementById('btnExportLogCsv').addEventListener('click', async () => {
+    const headers = ['장비번호','세부설비명','설치위치','일자','구분','점검결과','측정값/항목','상세내용'];
+    const lines = [headers.map(csvEscape).join(',')];
+    db.equipments.forEach(e => {
+      sortLogs(e.logs).forEach(l => {
+        lines.push([e.id, e.name, e.location, l.date, l.type, l.result, l.value, l.note].map(csvEscape).join(','));
+      });
+    });
+    triggerDownload(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' }), `maintenance_logs_${dateISO(0)}.csv`);
+    await saveBackupMeta('점검·수리 이력 CSV 내보내기');
+    await updateBackupStats();
+    showToast('점검·수리 이력 CSV를 내보냈습니다.');
+  });
+
+  document.getElementById('btnExportPartCsv').addEventListener('click', async () => {
+    const headers = ['장비번호','세부설비명','설치위치','부속명','교체주기(개월)','다음교체예정일','D-day'];
+    const lines = [headers.map(csvEscape).join(',')];
+    db.equipments.forEach(e => {
+      (e.parts || []).forEach(p => {
+        lines.push([e.id, e.name, e.location, p.name, p.cycleMonths, p.nextDate, formatDday(diffDays(p.nextDate))].map(csvEscape).join(','));
+      });
+    });
+    triggerDownload(new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' }), `parts_schedule_${dateISO(0)}.csv`);
+    await saveBackupMeta('부속 교체주기 CSV 내보내기');
+    await updateBackupStats();
+    showToast('부속 교체주기 CSV를 내보냈습니다.');
+  });
+
+  document.getElementById('importJsonFile').addEventListener('change', ev => {
+    clearPendingImports();
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = e => {
+      try {
+        const parsed = JSON.parse(String(e.target.result || ''));
+        const sanitized = sanitizeLoadedDB(parsed, db && db.facilityMeta);
+        if (!sanitized) { showImportError('올바른 백업 JSON 형식이 아닙니다.'); return; }
+        pendingJsonPayload = sanitized;
+        const totalCnt = countAllEquipments(sanitized);
+        const siteCnt = sanitized.sites.length;
+        const stamp = parsed.exportedAt || parsed.updatedAt;
+        document.getElementById('jsonConfirmTitle').textContent = `JSON 백업 확인: ${siteCnt}개 현장 · 총 ${totalCnt}대${stamp ? ` (${formatStamp(stamp)})` : ''}`;
+        document.getElementById('jsonConfirmSub').textContent = `병합 시 현재 현장/다중 현장에 신규 장비·현장을 추가하고, 덮어쓰기 시 전체 데이터를 교체합니다.`;
+        document.getElementById('jsonConfirmBox').classList.add('show');
+      } catch (_) {
+        showImportError('JSON 파일을 읽지 못했습니다.');
+      }
+    };
+    reader.readAsText(file, 'utf-8');
+  });
+
+  document.getElementById('btnJsonMerge').addEventListener('click', async () => {
+    if (!pendingJsonPayload) return;
+    let added = 0, updated = 0;
+    if (pendingJsonPayload.sites.length === 1 && rootDB.sites.length >= 1) {
+      const incoming = pendingJsonPayload.sites[0];
+      const map = new Map(db.equipments.map(e => [e.id, e]));
+      incoming.equipments.forEach(item => {
+        if (map.has(item.id)) updated++; else added++;
+        map.set(item.id, item);
+        ensureBuildingInSite(db, item.building);
+      });
+      db.equipments = Array.from(map.values());
+    } else {
+      const siteMap = new Map(rootDB.sites.map(s => [s.id, s]));
+      pendingJsonPayload.sites.forEach(incSite => {
+        if (siteMap.has(incSite.id)) {
+          const cur = siteMap.get(incSite.id);
+          const eqMap = new Map(cur.equipments.map(e => [e.id, e]));
+          incSite.equipments.forEach(item => {
+            if (eqMap.has(item.id)) updated++; else added++;
+            eqMap.set(item.id, item);
+            ensureBuildingInSite(cur, item.building);
+          });
+          cur.equipments = Array.from(eqMap.values());
+        } else {
+          added += incSite.equipments.length;
+          rootDB.sites.push(incSite);
+        }
+      });
+    }
+    await applyLoadedDB(rootDB, false);
+    await saveBackupMeta('JSON 병합 복원');
+    clearPendingImports();
+    showToast(`JSON 병합 완료: 신규 ${added}대, 업데이트 ${updated}대`);
+  });
+
+  document.getElementById('btnJsonOverwrite').addEventListener('click', async () => {
+    if (!pendingJsonPayload) return;
+    const count = countAllEquipments(pendingJsonPayload);
+    await applyLoadedDB(pendingJsonPayload, false);
+    await saveBackupMeta('JSON 덮어쓰기 복원');
+    clearPendingImports();
+    showToast(`JSON 덮어쓰기 완료: ${pendingJsonPayload.sites.length}개 현장, 총 ${count}대 반영`);
+  });
+
+  document.getElementById('btnJsonCancel').addEventListener('click', clearPendingImports);
+
+  document.getElementById('importCsvFile').addEventListener('change', ev => {
+    clearPendingImports();
+    const file = ev.target.files && ev.target.files[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = e => {
+      const rows = parseCsv(String(e.target.result || ''));
+      if (rows.length < 2) { showImportError('CSV 파일에 헤더와 데이터 행이 필요합니다.'); return; }
+      const header = rows[0].map(h => h.trim());
+      const findCol = names => header.findIndex(h => names.includes(h));
+      const idx = {
+        id: findCol(['장비번호', 'id']),
+        building: findCol(['건물', 'building']),
+        floor: findCol(['층', 'floor']),
+        cat: findCol(['설비분류코드', 'cat', 'category_code']),
+        name: findCol(['세부설비명', '설비명', 'name']),
+        location: findCol(['설치위치', '위치', 'location']),
+        maker: findCol(['제조사', 'maker']),
+        model: findCol(['모델명', 'model']),
+        capacity: findCol(['규격·용량', '규격', '용량', 'capacity']),
+        power: findCol(['전원사양', '전원', 'power']),
+        mfgDate: findCol(['제조년월', 'mfgDate', 'mfg_date']),
+        qty: findCol(['수량', 'qty']),
+        cycle: findCol(['점검주기', 'cycle']),
+        nextCheckDate: findCol(['다음점검예정일', 'nextCheckDate', 'next_check_date']),
+        perfTarget: findCol(['성능점검대상', '성능점검', 'perfTarget', 'perf_target']),
+        ref: findCol(['비고', '근거', 'ref'])
+      };
+      if (idx.id === -1 || idx.name === -1) {
+        showImportError('CSV 헤더에 "장비번호"와 "세부설비명" 열이 필요합니다.');
+        return;
+      }
+      const parsedItems = [];
+      for (let r = 1; r < rows.length; r++) {
+        const cols = rows[r];
+        const get = i => (i >= 0 && cols[i] !== undefined) ? cols[i].trim() : '';
+        const id = get(idx.id);
+        const name = get(idx.name);
+        if (!id || !name) continue;
+        parsedItems.push({
+          id,
+          building: get(idx.building) || '본관',
+          floor: get(idx.floor) || 'B1',
+          cat: get(idx.cat) || 'PMP',
+          name,
+          location: get(idx.location),
+          maker: get(idx.maker),
+          model: get(idx.model),
+          capacity: get(idx.capacity),
+          power: get(idx.power),
+          mfgDate: get(idx.mfgDate),
+          qty: Number(get(idx.qty)) || 1,
+          cycle: get(idx.cycle) || '반기 1회',
+          nextCheckDate: get(idx.nextCheckDate),
+          perfTarget: get(idx.perfTarget) || '확인필요',
+          ref: get(idx.ref)
+        });
+      }
+      if (!parsedItems.length) { showImportError('유효한 장비 행이 없습니다.'); return; }
+      pendingCsvRows = parsedItems;
+      const existingIds = new Set(db.equipments.map(x => x.id));
+      const updatedCount = parsedItems.filter(x => existingIds.has(x.id)).length;
+      document.getElementById('csvConfirmTitle').textContent = `CSV 확인 완료: 총 ${parsedItems.length}건`;
+      document.getElementById('csvConfirmSub').textContent = `신규 추가 ${parsedItems.length - updatedCount}건 · 기존 장비 업데이트 ${updatedCount}건 (이력·부속·사진 유지).`;
+      document.getElementById('csvConfirmBox').classList.add('show');
+    };
+    reader.readAsText(file, 'utf-8');
+  });
+
+  document.getElementById('btnCsvApply').addEventListener('click', async () => {
+    if (!pendingCsvRows) return;
+    let added = 0, updated = 0;
+    const map = new Map(db.equipments.map(e => [e.id, e]));
+    pendingCsvRows.forEach(row => {
+      if (map.has(row.id)) {
+        const prev = map.get(row.id);
+        map.set(row.id, { ...prev, ...row, photoDataUrl: prev.photoDataUrl || '', parts: prev.parts || [], logs: prev.logs || [] });
+        updated++;
+      } else {
+        map.set(row.id, {
+          ...row,
+          photoDataUrl: '',
+          parts: [],
+          logs: [{ id: 'l_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6), date: dateISO(0), type: '메모', result: '해당없음', value: '', note: 'CSV 일괄 등록 완료' }]
+        });
+        added++;
+      }
+      ensureBuildingInSite(db, row.building);
+    });
+    db.equipments = Array.from(map.values());
+    await applyLoadedDB(rootDB, false);
+    await saveBackupMeta('장비 CSV 일괄 반영');
+    clearPendingImports();
+    showToast(`CSV 반영 완료: 신규 ${added}건, 업데이트 ${updated}건`);
+  });
+
+  document.getElementById('btnCsvCancel').addEventListener('click', clearPendingImports);
+
+  // Reset / Clear All
+  document.getElementById('btnResetDemo').addEventListener('click', () => {
+    openConfirm({
+      title: '예시 데이터로 초기화',
+      desc: '현재 등록된 모든 장비와 이력이 삭제되고 기본 예시 5건으로 교체됩니다. 계속할까요?',
+      okText: '초기화 실행',
+      onOk: async () => {
+        kpiFilter = 'all';
+        await applyLoadedDB(createDefaultDB(true), false);
+        closeSettingsModal();
+        showToast('예시 데이터 5건으로 초기화했습니다.');
+      }
+    });
+  });
+
+  document.getElementById('btnClearAllData').addEventListener('click', () => {
+    openConfirm({
+      title: '현재 현장 장비 비우기',
+      desc: `[${db.name}] 현장의 모든 장비를 비우고 빈 상태로 시작합니다.`,
+      okText: '전체 비우기',
+      onOk: async () => {
+        kpiFilter = 'all';
+        db.equipments = [];
+        await applyLoadedDB(rootDB, false);
+        closeSettingsModal();
+        showToast(`[${db.name}] 현장의 장비를 모두 비웠습니다.`);
+      }
+    });
+  });
+
+  window.addEventListener('online', () => { updateNetworkBanner(); showToast('온라인에 연결되었습니다.'); });
+  window.addEventListener('offline', () => { updateNetworkBanner(); showToast('오프라인 모드로 전환되었습니다. 기록은 기기에 저장됩니다.'); });
+  window.addEventListener('hashchange', handleHashNavigation);
+}
+
+// --- Bootstrap ---
+async function bootstrap() {
+  populateCategorySelects();
+  bindEvents();
+  initPwaLifecycle();
+
+  rootDB = await loadMainDB();
+  db = getActiveSite(rootDB);
+  selectedId = db.equipments[0] ? db.equipments[0].id : null;
+  renderSiteSwitchers();
+  populateBuildingSuggestions();
+  if (db.buildings && db.buildings[0]) {
+    document.getElementById('regBuilding').value = db.buildings[0].name;
+  }
+  document.getElementById('repFacilityName').value = db.facilityMeta.facilityName;
+  document.getElementById('repAddress').value = db.facilityMeta.address || '';
+  document.getElementById('repInspector').value = db.facilityMeta.inspector;
+
+  driveSync = new DriveSyncManager({
+    getDB: () => rootDB,
+    applyLoadedDB,
+    onStatusChange: status => {
+      document.getElementById('syncDotSide').className = 'sync-dot ' + status.dotClass;
+      document.getElementById('syncDotMobile').className = 'sync-dot ' + status.dotClass;
+      document.getElementById('syncLabelSide').textContent = status.label;
+
+      document.getElementById('btnSaveLocalFile').style.display = status.localConnected ? 'inline-flex' : 'none';
+      document.getElementById('btnReloadLocalFile').style.display = status.localConnected ? 'inline-flex' : 'none';
+      document.getElementById('localAutoSaveWrap').style.display = status.localConnected ? 'flex' : 'none';
+
+      document.getElementById('btnDrivePush').disabled = !status.driveConnected;
+      document.getElementById('btnDrivePull').disabled = !status.driveConnected;
+
+      const banner = document.getElementById('reconnectFileBanner');
+      if (status.hasRememberedHandle && window.location.protocol !== 'file:') {
+        document.getElementById('reconnectFileText').textContent = `이전에 연결한 Google Drive 파일(${status.localFileName})을 한 번에 다시 연결할 수 있습니다.`;
+        banner.style.display = 'flex';
+      } else {
+        banner.style.display = 'none';
+      }
+    },
+    onBackupAction: async label => {
+      await saveBackupMeta(label);
+      await updateBackupStats();
+    },
+    showToast,
+    openConfirm
+  });
+
+  await driveSync.init();
+
+  buildingCtrl = new BuildingDrawingController({
+    getDB: () => db,
+    persistDB,
+    generateNextCode,
+    showToast,
+    openConfirm,
+    openSettingsModal,
+    openEquipmentDetail: eqId => {
+      selectedId = eqId;
+      switchView('detail');
+    },
+    openEquipmentReport: (reportType, eqId) => {
+      currentReport = reportType;
+      if (reportType === 'inventory') currentInventoryScope = `equip:${eqId}`;
+      else if (reportType === 'checklist') currentChecklistScope = `equip:${eqId}`;
+      document.querySelectorAll('[data-report]').forEach(b => b.classList.toggle('active', b.dataset.report === reportType));
+      switchView('report');
+    },
+    syncFacilityMetaFromBuilding,
+    openSiteModal,
+    openBuildingDashboard: bldName => {
+      buildingFilter = bldName || '';
+      const sel = document.getElementById('filterBuilding');
+      if (sel) sel.value = buildingFilter;
+      switchView('dashboard');
+    }
+  });
+
+  await refreshAiBadge();
+  await updateBackupStats();
+  updateNetworkBanner();
+  renderDashboard();
+  updateCodePreview();
+  handleHashNavigation();
+}
+
+bootstrap();

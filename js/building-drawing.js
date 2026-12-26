@@ -1,0 +1,1509 @@
+import { CAT_LABEL } from './constants.js';
+import {
+  dateISO, diffDays, getUrgentPart, escapeHtml,
+  compressImageFile, readDocumentOrImageFile
+} from './utils.js';
+import {
+  loadGeminiConfig,
+  normalizeBuildingItem,
+  computeSiteRollup,
+  syncSiteDerivedMeta
+} from './storage.js';
+import { analyzeBuildingLedgerWithGemini } from './gemini-ocr.js';
+import {
+  isCadFileName,
+  parseCadFile,
+  renderCadToCanvasData
+} from './cad-parser.js';
+import { DrawingBatchController } from './drawing-batch.js';
+
+const PIPE_COLORS = {
+  '급수': '#2563eb',
+  '급탕': '#ea580c',
+  '냉수': '#0891b2',
+  '온수': '#dc2626',
+  '공조': '#059669',
+  '배기': '#64748b',
+  '배수': '#7c3aed',
+  '가스': '#ca8a04'
+};
+
+const ZONE_COLORS = {
+  '기계실': '#eff6ff',
+  '열원실': '#fff7ed',
+  '공조실': '#ecfdf5',
+  '저수조실': '#ecfeff',
+  '환기실': '#f0fdf4',
+  '기타': '#f8fafc'
+};
+
+function evaluateStatutoryRequirement(bInfo) {
+  const area = parseFloat(String(bInfo.totalFloorArea || '').replace(/,/g, ''));
+  const hhMatch = /(\d+)/.exec(String(bInfo.households || '').replace(/,/g, ''));
+  const hh = hhMatch ? parseInt(hhMatch[1], 10) : 0;
+  const isApt = /공동주택|아파트|주상복합/i.test(`${bInfo.mainUse || ''} ${bInfo.subUse || ''}`);
+
+  let perfStatus = '연면적·세대수 입력 시 자동 판정';
+  let perfTone = 'badge-gray';
+  let managerGradeGuide = '연면적 또는 세대수를 입력하면 기계설비법 선임 기준 참고가 표시됩니다.';
+
+  if (!Number.isNaN(area) && area > 0) {
+    if (area >= 30000 || (isApt && hh >= 2000)) {
+      perfStatus = '유지관리·성능점검 대상';
+      perfTone = 'badge-primary';
+      managerGradeGuide = '책임유지관리자 [특급] + 보조유지관리자 1명 선임 기준 구간 (연면적 3만㎡ 이상 / 2,000세대 이상 참고)';
+    } else if (area >= 15000 || (isApt && hh >= 1000)) {
+      perfStatus = '유지관리·성능점검 대상';
+      perfTone = 'badge-primary';
+      managerGradeGuide = '책임유지관리자 [고급] 선임 기준 구간 (연면적 1.5만~3만㎡ / 1,000~2,000세대 참고)';
+    } else if (area >= 10000 || (isApt && hh >= 500)) {
+      perfStatus = '유지관리·성능점검 대상';
+      perfTone = 'badge-primary';
+      managerGradeGuide = '책임유지관리자 [중급] 선임 기준 구간 (연면적 1만~1.5만㎡ / 500~1,000세대 참고)';
+    } else if (isApt && hh >= 300) {
+      perfStatus = '중앙집중식·지역난방 시 대상';
+      perfTone = 'badge-warn';
+      managerGradeGuide = '300~500세대 중앙집중식/지역난방 공동주택: 책임유지관리자 [초급] 선임 및 성능점검 대상';
+    } else {
+      perfStatus = '법정 의무 규모 미만 (자체 관리)';
+      perfTone = 'badge-ok';
+      managerGradeGuide = '연면적 1만㎡ 미만 일반 건축물 (자체 유지관리 활용 가능 · 지자체·용도별 예외 별도 확인)';
+    }
+  } else if (isApt && hh >= 500) {
+    perfStatus = '유지관리·성능점검 대상';
+    perfTone = 'badge-primary';
+    managerGradeGuide = `${hh}세대 공동주택 기준 유지관리자 선임 및 성능점검 대상입니다.`;
+  }
+  return { perfStatus, perfTone, managerGradeGuide, area };
+}
+
+export class BuildingDrawingController {
+  constructor({
+    getDB,
+    persistDB,
+    generateNextCode,
+    showToast,
+    openConfirm,
+    openSettingsModal,
+    openEquipmentDetail,
+    openEquipmentReport,
+    syncFacilityMetaFromBuilding,
+    openSiteModal,
+    openBuildingDashboard
+  }) {
+    this.getDB = getDB;
+    this.persistDB = persistDB;
+    this.generateNextCode = generateNextCode;
+    this.showToast = showToast;
+    this.openConfirm = openConfirm;
+    this.openSettingsModal = openSettingsModal;
+    this.openEquipmentDetail = openEquipmentDetail;
+    this.openEquipmentReport = openEquipmentReport;
+    this.syncFacilityMetaFromBuilding = syncFacilityMetaFromBuilding;
+    this.openSiteModal = openSiteModal || (() => {});
+    this.openBuildingDashboard = openBuildingDashboard || (() => {});
+
+    this.subTab = 'info'; // 'info' | 'extract' | 'map'
+    this.selectedBuildingId = null;
+    this.pendingLedgerResult = null;
+    this.ledgerStatus = { msg: '', tone: '' };
+
+    this.batchController = new DrawingBatchController({
+      getDB,
+      persistDB,
+      generateNextCode,
+      showToast,
+      openSettingsModal,
+      findSimilarEquipment: cand => this.findSimilarEquipment(cand),
+      onRequestRender: () => this.render(),
+      onBatchCommitted: firstDrw => {
+        if (firstDrw) {
+          this.selectedDrawingId = firstDrw.id;
+          this.selectedPinId = (firstDrw.pins && firstDrw.pins[0]) ? firstDrw.pins[0].id : null;
+        }
+        this.setSubTab('map');
+      }
+    });
+
+    this.selectedDrawingId = null;
+    this.selectedPinId = null;
+    this.mapTool = 'select'; // 'select' | 'add_equip' | 'add_memo' | 'add_room' | 'add_pipe'
+    this.pipeStartPt = null;
+    this.draggingPin = null;
+    this.lightboxUrl = '';
+  }
+
+  setSubTab(tab) {
+    this.subTab = tab;
+    this.pipeStartPt = null;
+    this.render();
+  }
+
+  getActiveDrawing() {
+    const db = this.getDB();
+    if (!db.drawings || !db.drawings.length) return null;
+    let found = db.drawings.find(d => d.id === this.selectedDrawingId);
+    if (!found) {
+      found = db.drawings[0];
+      this.selectedDrawingId = found.id;
+    }
+    return found;
+  }
+
+  getEquipmentPhotos(eq) {
+    const list = [];
+    if (eq.photoDataUrl) {
+      list.push({ id: '__primary__', caption: '대표 명판 사진', takenAt: eq.mfgDate || '', dataUrl: eq.photoDataUrl, isPrimary: true });
+    }
+    if (Array.isArray(eq.photos)) {
+      eq.photos.forEach(p => list.push({ ...p, isPrimary: false }));
+    }
+    return list;
+  }
+
+  getPinStatusColor(pin) {
+    if (!pin.equipId) return '#475569';
+    const eq = this.getDB().equipments.find(e => e.id === pin.equipId);
+    if (!eq) return '#64748b';
+    const lastCheck = (eq.logs || []).find(l => l.type === '점검');
+    if (lastCheck && lastCheck.result === '부적합') return '#be123c';
+    const up = getUrgentPart(eq);
+    if (up && up.days < 0) return '#be123c';
+    const dd = diffDays(eq.nextCheckDate);
+    if ((dd !== null && dd <= 7) || (up && up.days <= 14)) return '#d97706';
+    return pin.verified ? '#047857' : '#1d4ed8';
+  }
+
+  render() {
+    const container = document.getElementById('buildingViewRoot');
+    if (!container) return;
+
+    const db = this.getDB();
+    const drawCount = (db.drawings || []).length;
+
+    container.innerHTML = `
+      <div class="page-head no-print">
+        <div>
+          <h1 class="page-title">건물 · 도면 관리</h1>
+          <p class="page-desc">동별 건축물대장 AI 판독, 도면 일괄 업로드·자동 분류, 현장 사진 기반 실무자 현황 도면을 한곳에서 관리합니다.</p>
+        </div>
+      </div>
+
+      <div class="building-subtabs no-print">
+        <div class="seg-tabs" role="tablist" style="width:100%;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));">
+          <button type="button" class="seg-btn ${this.subTab === 'info' ? 'active' : ''}" data-bsub="info">1. 건축물 현황 · 대장 판독</button>
+          <button type="button" class="seg-btn ${this.subTab === 'extract' ? 'active' : ''}" data-bsub="extract">2. 도면 일괄 업로드 · AI 분류${this.batchController.getQueueCount() ? ` (${this.batchController.getQueueCount()})` : ''}</button>
+          <button type="button" class="seg-btn ${this.subTab === 'map' ? 'active' : ''}" data-bsub="map">3. 실무자 현황 도면 (${drawCount})</button>
+        </div>
+      </div>
+
+      <div id="buildingSubPane"></div>
+    `;
+
+    container.querySelectorAll('[data-bsub]').forEach(btn => {
+      btn.addEventListener('click', () => this.setSubTab(btn.dataset.bsub));
+    });
+
+    const pane = document.getElementById('buildingSubPane');
+    if (this.subTab === 'info') this.renderBuildingInfoPane(pane);
+    else if (this.subTab === 'extract') this.renderDrawingExtractPane(pane);
+    else this.renderAsBuiltMapPane(pane);
+  }
+
+  // =========================================================================
+  // SUBTAB 1: 관리주체(단지) 총괄 + 복수 건물(동) 관리 & 건축물대장 AI 판독
+  // =========================================================================
+  getActiveBuildingItem() {
+    const site = this.getDB();
+    if (!Array.isArray(site.buildings) || !site.buildings.length) {
+      site.buildings = [normalizeBuildingItem({ name: '본관', roadAddress: site.roadAddress || '' }, '본관')];
+    }
+    let found = site.buildings.find(b => b.id === this.selectedBuildingId);
+    if (!found) {
+      found = site.buildings[0];
+      this.selectedBuildingId = found.id;
+    }
+    return found;
+  }
+
+  renderBuildingInfoPane(pane) {
+    const site = this.getDB();
+    const b = this.getActiveBuildingItem();
+    const rollup = computeSiteRollup(site);
+    const rollupRule = evaluateStatutoryRequirement({
+      totalFloorArea: rollup.totalFloorAreaSum || b.totalFloorArea,
+      households: rollup.totalHouseholds ? `${rollup.totalHouseholds}세대` : b.households,
+      mainUse: rollup.mainUseCombined || b.mainUse,
+      subUse: b.subUse
+    });
+    const bRule = evaluateStatutoryRequirement(b);
+
+    const ledgerFields = [
+      ['name', '동(건물) 명칭'],
+      ['roadAddress', '도로명 주소'],
+      ['jibunAddress', '지번 주소'],
+      ['mainUse', '주용도'],
+      ['subUse', '부속/기타용도'],
+      ['totalFloorArea', '연면적 (㎡)'],
+      ['buildingArea', '건축면적 (㎡)'],
+      ['siteArea', '대지면적 (㎡)'],
+      ['floorsUnder', '지하 층수'],
+      ['floorsAbove', '지상 층수'],
+      ['structure', '주구조'],
+      ['approvalDate', '사용승인일'],
+      ['households', '세대수 / 호수'],
+      ['ledgerSummary', '대장 특이사항 요약']
+    ];
+
+    const reviewHtml = this.pendingLedgerResult ? `
+      <div class="review-panel">
+        <div class="review-panel-head">
+          <strong>건축물대장 AI 추출 결과 검토 → [${escapeHtml(b.name)}] 반영</strong>
+          <span class="badge badge-primary">반영할 항목만 선택·수정하세요</span>
+        </div>
+        <div class="ledger-review-grid">
+          ${ledgerFields.map(([k, lbl]) => {
+            const val = this.pendingLedgerResult[k] || '';
+            const checked = val ? 'checked' : '';
+            return `
+              <div class="ledger-review-row">
+                <label class="ledger-chk">
+                  <input type="checkbox" data-ledger-chk="${k}" ${checked}>
+                  <span>${escapeHtml(lbl)}</span>
+                </label>
+                <input type="text" class="input" data-ledger-val="${k}" value="${escapeHtml(val)}" placeholder="추출값 없음 (직접 입력 가능)">
+              </div>
+            `;
+          }).join('')}
+        </div>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:10px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary btn-sm" id="btnCancelLedgerReview">닫기</button>
+          <button type="button" class="btn btn-primary btn-sm" id="btnApplyLedgerReview">선택 항목 [${escapeHtml(b.name)}]에 반영</button>
+        </div>
+      </div>
+    ` : '';
+
+    const buildingCardsHtml = site.buildings.map(item => {
+      const isAct = item.id === b.id;
+      const eqCount = site.equipments.filter(e => (e.building || '본관') === item.name).length;
+      const areaNum = parseFloat(String(item.totalFloorArea || '').replace(/,/g, ''));
+      const areaLabel = !Number.isNaN(areaNum) && areaNum > 0 ? `${areaNum.toLocaleString()} ㎡` : '연면적 미입력';
+      const flLabel = (item.floorsUnder || item.floorsAbove)
+        ? `B${item.floorsUnder || 0}~${item.floorsAbove || 0}F`
+        : '층수 미입력';
+      return `
+        <div class="bld-mgr-card ${isAct ? 'active' : ''}" data-select-bld="${escapeHtml(item.id)}">
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+            <strong style="font-size:14.5px;">${escapeHtml(item.name)}</strong>
+            <span class="badge ${isAct ? 'badge-primary' : 'badge-gray'}">장비 ${eqCount}대</span>
+          </div>
+          <div style="font-size:12px;color:var(--text-sub);">${escapeHtml(areaLabel)} · ${escapeHtml(flLabel)}</div>
+          <div style="font-size:11.5px;color:var(--text-muted);">${escapeHtml(item.mainUse || '주용도 미입력')}</div>
+        </div>
+      `;
+    }).join('');
+
+    pane.innerHTML = `
+      <!-- 1. 관리주체(현장/단지) 합산 총괄 & 다중 건물 요약 -->
+      <div class="statutory-banner card" style="margin-bottom:14px;">
+        <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;">
+          <div style="flex:1;min-width:240px;">
+            <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:5px;">
+              <strong style="font-size:16px;">${escapeHtml(site.name || '현장명 미입력')}</strong>
+              ${site.ownerManager ? `<span class="badge badge-gray">관리주체: ${escapeHtml(site.ownerManager)}</span>` : ''}
+              <span class="badge badge-primary">소속 건물 ${rollup.buildingCount}동</span>
+              ${rollup.totalFloorAreaSum > 0 ? `<span class="badge badge-ok">합산 연면적 ${rollup.totalFloorAreaSum.toLocaleString()} ㎡</span>` : ''}
+              <span class="badge ${rollupRule.perfTone}">${escapeHtml(rollupRule.perfStatus)}</span>
+            </div>
+            <div style="font-size:13px;color:var(--text-sub);line-height:1.5;">${escapeHtml(rollupRule.managerGradeGuide)}</div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnOpenSiteMgrFromTab">다른 관리현장 전환 · 추가</button>
+        </div>
+      </div>
+
+      <!-- 2. 관리주체(단지) 공통 정보 (접이식으로 깔끔하게 정리) -->
+      <details class="card site-meta-details" style="margin-bottom:14px;">
+        <summary class="site-meta-summary">
+          <span>관리주체 · 단지 공통 정보 수정 <small style="font-weight:400;color:var(--text-muted);">(현장명 · 관리주체 · 대표주소 · 선임 유지관리자)</small></span>
+          <span class="badge badge-gray">펼쳐서 수정</span>
+        </summary>
+        <form id="siteMetaForm" style="margin-top:12px;">
+          <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(190px,1fr));">
+            <div class="field">
+              <label for="sName">현장 / 단지명 *</label>
+              <input id="sName" name="name" class="input" value="${escapeHtml(site.name || '')}" required>
+            </div>
+            <div class="field">
+              <label for="sOwner">관리주체 (소유자/관리단)</label>
+              <input id="sOwner" name="ownerManager" class="input" value="${escapeHtml(site.ownerManager || '')}" placeholder="예: OO빌딩 관리단">
+            </div>
+            <div class="field">
+              <label for="sAddr">대표 도로명 주소</label>
+              <input id="sAddr" name="roadAddress" class="input" value="${escapeHtml(site.roadAddress || '')}">
+            </div>
+            <div class="field">
+              <label for="sMgrName">선임 유지관리자</label>
+              <input id="sMgrName" name="managerName" class="input" value="${escapeHtml(site.managerName || '')}">
+            </div>
+            <div class="field">
+              <label for="sMgrGrade">유지관리자 자격등급</label>
+              <select id="sMgrGrade" name="managerGrade" class="select">
+                ${['특급', '고급', '중급', '초급', '보조', '미선임'].map(g => `<option value="${g}" ${site.managerGrade === g ? 'selected' : ''}>${g}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field">
+              <label for="sMgrDate">선임일자</label>
+              <input id="sMgrDate" name="managerAppointedDate" class="input" type="date" value="${escapeHtml(site.managerAppointedDate || '')}">
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:12px;">
+            <button type="submit" class="btn btn-primary btn-sm">관리주체 정보 저장</button>
+          </div>
+        </form>
+      </details>
+
+      <!-- 3. 소속 건물(동) 목록 선택 & 추가 -->
+      <div class="card" style="margin-bottom:14px;">
+        <div class="section-title">
+          <span>소속 건물(동) 목록 — 1개 관리주체 내 여러 동 개별 관리 (${site.buildings.length}동)</span>
+          <button type="button" class="btn btn-primary btn-xs" id="btnAddBuildingInSite">+ 새 건물(동) 추가</button>
+        </div>
+        <div class="bld-mgr-grid">
+          ${buildingCardsHtml}
+        </div>
+      </div>
+
+      <!-- 4. 선택한 동(건물) 건축물대장 AI 판독 + 동별 상세 현황 -->
+      <div class="two-col">
+        <div class="card">
+          <h2 class="section-title">
+            <span>[${escapeHtml(b.name)}] 건축물대장 AI 자동 판독</span>
+            <span class="badge badge-primary">PDF · 사진 지원</span>
+          </h2>
+          <div class="scan-drop">
+            <div style="font-size:13px;color:var(--text-sub);line-height:1.55;">
+              선택된 동(<strong>${escapeHtml(b.name)}</strong>)의 <strong>건축물대장 PDF</strong> 또는 <strong>사진</strong>을 올리면 Gemini AI가 연면적·층수·주용도·구조·사용승인일·주소를 자동으로 읽어옵니다.<br>
+              추출 결과는 아래에서 검토 후 해당 동에 반영되며, 단지 합산 연면적이 자동 갱신됩니다.
+            </div>
+            <div class="sim-btns">
+              <label class="btn btn-primary" style="cursor:pointer;">
+                <span>건축물대장 PDF / 파일 선택</span>
+                <input type="file" id="ledgerFileInput" accept="application/pdf,image/*" style="display:none;">
+              </label>
+              <label class="btn btn-secondary" style="cursor:pointer;">
+                <span>카메라 촬영</span>
+                <input type="file" id="ledgerCameraInput" accept="image/*" capture="environment" style="display:none;">
+              </label>
+            </div>
+            ${this.ledgerStatus.msg ? `<div class="scan-status show ${this.ledgerStatus.tone}">${escapeHtml(this.ledgerStatus.msg)}</div>` : ''}
+          </div>
+          ${reviewHtml}
+        </div>
+
+        <form id="buildingInfoForm" class="card">
+          <div class="section-title">
+            <span>[${escapeHtml(b.name)}] 동별 건축물 상세 현황</span>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <span class="badge ${bRule.perfTone}">단독: ${escapeHtml(bRule.perfStatus)}</span>
+              <button type="button" class="btn btn-soft btn-xs" id="btnJumpBldDashboard">이 동 장비 보기</button>
+              ${site.buildings.length > 1 ? `<button type="button" class="btn btn-danger-soft btn-xs" id="btnDeleteSelectedBld">이 동 삭제</button>` : ''}
+            </div>
+          </div>
+          <div class="form-grid">
+            <div class="field full">
+              <label for="bName">동(건물) 명칭 * <span style="font-weight:400;color:var(--text-muted);">(변경 시 소속 장비 건물명도 자동 갱신)</span></label>
+              <input id="bName" name="name" class="input" value="${escapeHtml(b.name)}" required placeholder="예: 본관, A동, 101동, 주차동">
+            </div>
+            <div class="field full">
+              <label for="bRoadAddr">도로명 주소</label>
+              <input id="bRoadAddr" name="roadAddress" class="input" value="${escapeHtml(b.roadAddress)}" placeholder="예: 서울특별시 강남구 테헤란로 123">
+            </div>
+            <div class="field full">
+              <label for="bJibunAddr">지번 주소 (대지위치)</label>
+              <input id="bJibunAddr" name="jibunAddress" class="input" value="${escapeHtml(b.jibunAddress)}" placeholder="예: 서울특별시 강남구 역삼동 123-4">
+            </div>
+            <div class="field">
+              <label for="bMainUse">주용도</label>
+              <input id="bMainUse" name="mainUse" class="input" value="${escapeHtml(b.mainUse)}" placeholder="예: 업무시설, 공동주택">
+            </div>
+            <div class="field">
+              <label for="bSubUse">부속/기타용도</label>
+              <input id="bSubUse" name="subUse" class="input" value="${escapeHtml(b.subUse)}" placeholder="예: 근린생활시설">
+            </div>
+            <div class="field">
+              <label for="bTotalArea">동 연면적 (㎡)</label>
+              <input id="bTotalArea" name="totalFloorArea" class="input" value="${escapeHtml(b.totalFloorArea)}" placeholder="예: 10200.5">
+            </div>
+            <div class="field">
+              <label for="bBuildArea">건축면적 (㎡)</label>
+              <input id="bBuildArea" name="buildingArea" class="input" value="${escapeHtml(b.buildingArea)}" placeholder="예: 1050.2">
+            </div>
+            <div class="field">
+              <label for="bSiteArea">대지면적 (㎡)</label>
+              <input id="bSiteArea" name="siteArea" class="input" value="${escapeHtml(b.siteArea)}" placeholder="예: 1650.0">
+            </div>
+            <div class="field">
+              <label for="bHouseholds">세대수 / 호수</label>
+              <input id="bHouseholds" name="households" class="input" value="${escapeHtml(b.households)}" placeholder="예: 120세대 또는 45호">
+            </div>
+            <div class="field">
+              <label for="bFloorsUnder">지하 층수</label>
+              <input id="bFloorsUnder" name="floorsUnder" class="input" type="number" min="0" value="${escapeHtml(b.floorsUnder)}" placeholder="예: 2">
+            </div>
+            <div class="field">
+              <label for="bFloorsAbove">지상 층수</label>
+              <input id="bFloorsAbove" name="floorsAbove" class="input" type="number" min="0" value="${escapeHtml(b.floorsAbove)}" placeholder="예: 10">
+            </div>
+            <div class="field">
+              <label for="bStructure">주구조</label>
+              <input id="bStructure" name="structure" class="input" value="${escapeHtml(b.structure)}" placeholder="예: 철근콘크리트구조">
+            </div>
+            <div class="field">
+              <label for="bApproval">사용승인일 (준공일)</label>
+              <input id="bApproval" name="approvalDate" class="input" type="date" value="${escapeHtml(b.approvalDate)}">
+            </div>
+            <div class="field full">
+              <label for="bSummary">동별 메모 · 층별 기계실·열원 요약</label>
+              <textarea id="bSummary" name="ledgerSummary" class="textarea" rows="3" placeholder="이 동의 기계실 위치, 열원 방식, 리모델링 이력 등을 기록하세요.">${escapeHtml(b.ledgerSummary)}</textarea>
+            </div>
+          </div>
+          <div style="display:flex;justify-content:flex-end;margin-top:16px;">
+            <button type="submit" class="btn btn-primary">[${escapeHtml(b.name)}] 현황 저장</button>
+          </div>
+        </form>
+      </div>
+    `;
+
+    // Bind site-level & building list events
+    document.getElementById('btnOpenSiteMgrFromTab').addEventListener('click', () => this.openSiteModal());
+
+    document.getElementById('siteMetaForm').addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      site.name = String(fd.get('name') || '').trim() || site.name;
+      site.ownerManager = String(fd.get('ownerManager') || '').trim();
+      site.roadAddress = String(fd.get('roadAddress') || '').trim();
+      site.managerName = String(fd.get('managerName') || '').trim();
+      site.managerGrade = String(fd.get('managerGrade') || '중급').trim();
+      site.managerAppointedDate = String(fd.get('managerAppointedDate') || '').trim();
+      syncSiteDerivedMeta(site);
+      this.syncFacilityMetaFromBuilding();
+      await this.persistDB();
+      this.showToast('관리주체 및 단지 공통 정보가 저장되었습니다.');
+      this.render();
+    });
+
+    pane.querySelectorAll('[data-select-bld]').forEach(card => {
+      card.addEventListener('click', () => {
+        this.selectedBuildingId = card.dataset.selectBld;
+        this.pendingLedgerResult = null;
+        this.ledgerStatus = { msg: '', tone: '' };
+        this.render();
+      });
+    });
+
+    document.getElementById('btnAddBuildingInSite').addEventListener('click', async () => {
+      const nextNum = site.buildings.length + 1;
+      const defaultName = nextNum === 2 ? '별관' : (nextNum === 3 ? '주차동' : `${nextNum}동`);
+      const newBld = normalizeBuildingItem({
+        id: 'bld_' + Date.now(),
+        name: defaultName,
+        roadAddress: site.roadAddress || ''
+      }, defaultName);
+      site.buildings.push(newBld);
+      this.selectedBuildingId = newBld.id;
+      syncSiteDerivedMeta(site);
+      this.syncFacilityMetaFromBuilding();
+      await this.persistDB();
+      this.showToast(`"${newBld.name}" 건물이 추가되었습니다. 명칭과 연면적을 수정해 저장하세요.`);
+      this.render();
+    });
+
+    const jumpBtn = document.getElementById('btnJumpBldDashboard');
+    if (jumpBtn) jumpBtn.addEventListener('click', () => this.openBuildingDashboard(b.name));
+
+    const delBldBtn = document.getElementById('btnDeleteSelectedBld');
+    if (delBldBtn) {
+      delBldBtn.addEventListener('click', () => {
+        const linkedCount = site.equipments.filter(e => e.building === b.name).length;
+        const fallbackBld = site.buildings.find(x => x.id !== b.id);
+        this.openConfirm({
+          title: `[${b.name}] 건물 삭제`,
+          desc: linkedCount > 0
+            ? `"${b.name}"에 소속된 장비 ${linkedCount}대는 "${fallbackBld.name}"으로 자동 이동되고 동 정보만 삭제됩니다. 계속할까요?`
+            : `"${b.name}" 건물 정보를 목록에서 삭제할까요?`,
+          okText: '동 삭제',
+          onOk: async () => {
+            if (linkedCount > 0 && fallbackBld) {
+              site.equipments.forEach(e => { if (e.building === b.name) e.building = fallbackBld.name; });
+            }
+            site.buildings = site.buildings.filter(x => x.id !== b.id);
+            this.selectedBuildingId = site.buildings[0] ? site.buildings[0].id : null;
+            syncSiteDerivedMeta(site);
+            this.syncFacilityMetaFromBuilding();
+            await this.persistDB();
+            this.showToast(`"${b.name}" 건물을 삭제했습니다.`);
+            this.render();
+          }
+        });
+      });
+    }
+
+    const handleLedgerFile = async ev => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      ev.target.value = '';
+      const cfg = await loadGeminiConfig();
+      if (!cfg.apiKey) {
+        this.ledgerStatus = { msg: 'Gemini API 키가 필요합니다. [Drive DB · AI 설정 → Gemini AI OCR]에서 키를 먼저 입력해 주세요.', tone: 'warn' };
+        this.render();
+        this.openSettingsModal('ai');
+        return;
+      }
+      this.ledgerStatus = { msg: `"${file.name}" 읽는 중... Gemini AI (${cfg.model})가 [${b.name}] 건축물대장을 판독하고 있습니다.`, tone: '' };
+      this.render();
+      try {
+        const prepared = await readDocumentOrImageFile(file, 1600, 0.85);
+        const result = await analyzeBuildingLedgerWithGemini({
+          apiKey: cfg.apiKey,
+          model: cfg.model,
+          dataUrl: prepared.dataUrl
+        });
+        this.pendingLedgerResult = result;
+        this.ledgerStatus = { msg: `건축물대장 판독 완료! 아래 추출 결과를 검토한 뒤 [${b.name}]에 반영하세요.`, tone: 'ok' };
+      } catch (err) {
+        this.ledgerStatus = { msg: `건축물대장 판독 실패: ${err.message || err}`, tone: 'error' };
+      }
+      this.render();
+    };
+
+    document.getElementById('ledgerFileInput').addEventListener('change', handleLedgerFile);
+    document.getElementById('ledgerCameraInput').addEventListener('change', handleLedgerFile);
+
+    const cancelBtn = document.getElementById('btnCancelLedgerReview');
+    if (cancelBtn) {
+      cancelBtn.addEventListener('click', () => {
+        this.pendingLedgerResult = null;
+        this.ledgerStatus = { msg: '', tone: '' };
+        this.render();
+      });
+    }
+
+    const applyBtn = document.getElementById('btnApplyLedgerReview');
+    if (applyBtn) {
+      applyBtn.addEventListener('click', async () => {
+        const oldName = b.name;
+        let count = 0;
+        pane.querySelectorAll('[data-ledger-chk]').forEach(chk => {
+          if (!chk.checked) return;
+          const k = chk.dataset.ledgerChk;
+          const inp = pane.querySelector(`[data-ledger-val="${k}"]`);
+          if (inp) {
+            b[k] = inp.value.trim();
+            count++;
+          }
+        });
+        if (b.name && b.name !== oldName) {
+          site.equipments.forEach(e => { if (e.building === oldName) e.building = b.name; });
+        }
+        syncSiteDerivedMeta(site);
+        this.syncFacilityMetaFromBuilding();
+        await this.persistDB();
+        this.pendingLedgerResult = null;
+        this.ledgerStatus = { msg: `${count}개 항목을 [${b.name}] 현황에 반영하고 단지 합산 연면적을 갱신했습니다.`, tone: 'ok' };
+        this.showToast(`[${b.name}] 건축물대장 정보가 반영되었습니다.`);
+        this.render();
+      });
+    }
+
+    document.getElementById('buildingInfoForm').addEventListener('submit', async ev => {
+      ev.preventDefault();
+      const fd = new FormData(ev.target);
+      const oldName = b.name;
+      for (const [k, v] of fd.entries()) {
+        b[k] = String(v || '').trim();
+      }
+      if (!b.name) b.name = oldName || '본관';
+      if (b.name !== oldName) {
+        site.equipments.forEach(e => { if (e.building === oldName) e.building = b.name; });
+      }
+      syncSiteDerivedMeta(site);
+      this.syncFacilityMetaFromBuilding();
+      await this.persistDB();
+      this.showToast(`[${b.name}] 건물 현황이 저장되고 단지 합산 및 법정 서식에 연동되었습니다.`);
+      this.render();
+    });
+  }
+
+  // =========================================================================
+  // SUBTAB 2: 도면 AI 판독 → 오래된 도면 장비 후보 검토·수정·일괄 등록
+  // =========================================================================
+  findSimilarEquipment(cand) {
+    const equips = this.getDB().equipments;
+    const norm = s => String(s || '').replace(/\s+/g, '').toLowerCase();
+    const cname = norm(cand.name);
+    return equips.find(e =>
+      (e.cat === cand.cat && e.floor === cand.floor && cname && norm(e.name).includes(cname.slice(0, 4))) ||
+      (cand.model && e.model && norm(cand.model) === norm(e.model) && e.floor === cand.floor)
+    ) || null;
+  }
+
+  renderDrawingExtractPane(pane) {
+    this.batchController.render(pane);
+  }
+
+  // =========================================================================
+  // SUBTAB 3: 실무자용 현황 도면 (As-Built) & 다중 현장 사진 매핑 워크스페이스
+  // =========================================================================
+  renderAsBuiltMapPane(pane) {
+    const db = this.getDB();
+    const drawings = db.drawings || [];
+    const drw = this.getActiveDrawing();
+
+    const selectorHtml = `
+      <div class="card no-print" style="margin-bottom:14px;padding:12px 14px;">
+        <div class="map-topbar">
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:1;min-width:220px;">
+            <select id="selectActiveDrawing" class="select" style="flex:1;min-width:200px;">
+              ${drawings.length
+                ? drawings.map(d => {
+                    const metaTag = [d.floor, d.drawingNo, d.drawingType].filter(Boolean).join(' · ');
+                    return `<option value="${escapeHtml(d.id)}" ${drw && drw.id === d.id ? 'selected' : ''}>[${escapeHtml(metaTag)}] ${escapeHtml(d.title)} (${(d.pins || []).length}핀)</option>`;
+                  }).join('')
+                : '<option value="">등록된 도면 없음</option>'}
+            </select>
+            <button type="button" class="btn btn-soft btn-sm" id="btnNewBlankDrawing">+ 새 빈 도면</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="btnGoExtractTab">AI 도면 분석</button>
+          </div>
+          ${drw ? `
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
+                <span>기반 도면 변경 (사진·DWG)</span>
+                <input type="file" id="replaceBaseImgInput" accept="image/*,.dwg,.dxf" style="display:none;">
+              </label>
+              <button type="button" class="btn btn-primary btn-sm" id="btnPrintAsBuilt">도면 인쇄 / PDF</button>
+              <button type="button" class="btn btn-danger-soft btn-sm" id="btnDeleteDrawing">삭제</button>
+            </div>
+          ` : ''}
+        </div>
+      </div>
+    `;
+
+    if (!drw) {
+      pane.innerHTML = selectorHtml + `
+        <div class="empty-state">
+          아직 생성된 현황 도면이 없습니다.<br>
+          <strong>[+ 새 빈 도면]</strong>으로 직접 시작하거나, <strong>[2. 도면 AI 판독 · 장비 검토]</strong>에서 도면 파일을 올려 자동 재구성해 보세요.
+        </div>
+      `;
+      this.bindMapTopBarOnly(pane);
+      return;
+    }
+
+    const viewModes = [
+      { id: 'reconstructed', label: '깔끔한 재구성 도면' },
+      { id: 'hybrid', label: '혼합 (기반 흐리게 + 재구성)' },
+      { id: 'original', label: '기반 도면 원본 + 핀' }
+    ];
+
+    const unplacedEquips = db.equipments;
+    const equipOptHtml = unplacedEquips.map(e =>
+      `<option value="${escapeHtml(e.id)}">${escapeHtml(e.id)} · ${escapeHtml(e.name)}</option>`
+    ).join('');
+
+    const selectedPin = (drw.pins || []).find(p => p.id === this.selectedPinId) || null;
+    const selectedEq = (selectedPin && selectedPin.equipId)
+      ? db.equipments.find(e => e.id === selectedPin.equipId)
+      : null;
+
+    const verifiedCount = (drw.pins || []).filter(p => p.verified).length;
+    const totalPins = (drw.pins || []).length;
+
+    const toolBarHint = {
+      select: '핀을 클릭해 사진·상세를 보거나, 드래그해서 실제 현장 위치로 이동하세요.',
+      add_equip: '배치할 장비를 선택한 뒤 도면 위의 원하는 위치를 클릭(탭)하세요.',
+      add_memo: '도면 위 원하는 위치를 클릭(탭)해 밸브·배관·주의사항 현장 메모 핀을 추가하세요.',
+      add_room: '구역 이름을 입력하고 도면 위를 클릭(탭)해 깔끔한 공간(실) 구역을 추가하세요.',
+      add_pipe: this.pipeStartPt
+        ? '끝점을 클릭(탭)하면 계통선이 완성됩니다.'
+        : '계통(급수/냉수/온수/공조/배기)을 고른 뒤 시작점 → 끝점을 차례로 클릭하세요.'
+    }[this.mapTool];
+
+    pane.innerHTML = `
+      ${selectorHtml}
+
+      <div class="asbuilt-print-area">
+        <div class="asbuilt-print-header only-print">
+          <h2>${escapeHtml(db.buildingInfo.name || db.facilityMeta.facilityName)} · ${escapeHtml(drw.title)} [${escapeHtml(drw.floor)}]</h2>
+          <div>작성일: ${dateISO(0)} · 유지관리자: ${escapeHtml(db.buildingInfo.managerName || db.facilityMeta.inspector)} · 현장 실측 확인: ${verifiedCount}/${totalPins}</div>
+        </div>
+
+        <div class="card no-print" style="margin-bottom:14px;padding:12px 14px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px;">
+            <div class="seg-tabs">
+              ${viewModes.map(m => `<button type="button" class="seg-btn ${drw.viewMode === m.id ? 'active' : ''}" data-map-view="${m.id}">${m.label}</button>`).join('')}
+            </div>
+            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+              <span class="badge badge-ok">현장 실측 확인 ${verifiedCount}/${totalPins}</span>
+              <span class="badge badge-gray">구역 ${(drw.rooms || []).length} · 계통 ${(drw.pipes || []).length}</span>
+            </div>
+          </div>
+
+          <div class="map-tools-bar">
+            <button type="button" class="btn btn-sm ${this.mapTool === 'select' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="select">선택·드래그 이동</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'add_equip' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_equip">+ 장비 핀 배치</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'add_memo' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_memo">+ 현장 메모 핀</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'add_room' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_room">+ 구역(실) 추가</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'add_pipe' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_pipe">+ 배관·계통선</button>
+          </div>
+
+          ${this.mapTool === 'add_equip' ? `
+            <div class="map-tool-options">
+              <label style="font-size:12px;font-weight:700;">배치할 장비:</label>
+              <select id="mapPickEquip" class="select" style="max-width:340px;">${equipOptHtml || '<option value="">등록된 장비 없음</option>'}</select>
+            </div>
+          ` : ''}
+          ${this.mapTool === 'add_room' ? `
+            <div class="map-tool-options">
+              <input id="mapNewRoomName" class="input" style="max-width:200px;" placeholder="구역명 (예: 펌프실)" value="신규 기계실">
+              <select id="mapNewRoomZone" class="select" style="max-width:130px;">
+                ${Object.keys(ZONE_COLORS).map(z => `<option value="${z}">${z}</option>`).join('')}
+              </select>
+              <input id="mapNewRoomW" class="input" type="number" min="10" max="90" value="32" style="width:74px;" title="너비(%)">
+              <input id="mapNewRoomH" class="input" type="number" min="10" max="90" value="32" style="width:74px;" title="높이(%)">
+              <span class="field-hint">너비% · 높이% 입력 후 도면 클릭</span>
+            </div>
+          ` : ''}
+          ${this.mapTool === 'add_pipe' ? `
+            <div class="map-tool-options">
+              <select id="mapNewPipeSystem" class="select" style="max-width:120px;">
+                ${Object.keys(PIPE_COLORS).map(s => `<option value="${s}">${s}</option>`).join('')}
+              </select>
+              <input id="mapNewPipeLabel" class="input" style="max-width:220px;" placeholder="계통 라벨 (예: 급수 주배관)">
+            </div>
+          ` : ''}
+
+          <div class="map-tool-hint">${escapeHtml(toolBarHint)}</div>
+        </div>
+
+        <div class="asbuilt-grid">
+          <div class="card map-canvas-card">
+            <div class="map-stage" id="asBuiltMapStage" data-tool="${this.mapTool}">
+              ${this.renderMapSvg(drw)}
+            </div>
+            <div class="map-legend">
+              <span><i class="leg-dot" style="background:#047857;"></i>현장 실측 확인(✓)</span>
+              <span><i class="leg-dot" style="background:#1d4ed8;"></i>도면 기준 미확인(?)</span>
+              <span><i class="leg-dot" style="background:#d97706;"></i>점검·교체 임박</span>
+              <span><i class="leg-dot" style="background:#be123c;"></i>부적합·초과</span>
+              <span><i class="leg-dot" style="background:#475569;"></i>현장 메모</span>
+            </div>
+          </div>
+
+          <div class="card map-inspector-card no-print">
+            ${this.renderSelectedPinInspector(drw, selectedPin, selectedEq)}
+          </div>
+        </div>
+
+        <div class="card" style="margin-top:14px;">
+          <h3 class="section-title" style="margin-bottom:8px;">도면 배치 장비 · 현장 확인 일람 (${totalPins}건)</h3>
+          <div style="overflow-x:auto;">
+            <table class="form-tbl">
+              <thead>
+                <tr>
+                  <th style="width:36px;">No</th>
+                  <th style="width:128px;">장비번호</th>
+                  <th>설비명 / 메모</th>
+                  <th style="width:110px;">분류</th>
+                  <th style="width:86px;">실측 확인</th>
+                  <th style="width:66px;">사진</th>
+                  <th>현장 위치 메모</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${(drw.pins || []).map((p, i) => {
+                  const eq = p.equipId ? db.equipments.find(e => e.id === p.equipId) : null;
+                  const pCount = eq ? this.getEquipmentPhotos(eq).length : 0;
+                  return `
+                    <tr class="map-table-row" data-select-pin="${escapeHtml(p.id)}" style="cursor:pointer;">
+                      <td class="c">${i + 1}</td>
+                      <td class="c">${escapeHtml(p.equipId || '[현장메모]')}</td>
+                      <td><strong>${escapeHtml(eq ? eq.name : p.label)}</strong></td>
+                      <td class="c">${escapeHtml(eq ? (CAT_LABEL[eq.cat] || eq.cat) : '메모')}</td>
+                      <td class="c">${p.verified ? '✓ 확인완료' : '? 미확인'}</td>
+                      <td class="c">${pCount > 0 ? `${pCount}장` : '-'}</td>
+                      <td>${escapeHtml(p.note || '')}</td>
+                    </tr>
+                  `;
+                }).join('') || '<tr><td colspan="7" class="c">배치된 장비 핀이 없습니다. [+ 장비 핀 배치]로 도면 위에 장비를 표시해 보세요.</td></tr>'}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      ${this.lightboxUrl ? `
+        <div class="modal-backdrop open confirm-layer" id="photoLightboxModal">
+          <div class="modal-card" style="max-width:780px;padding:12px;">
+            <div class="modal-head">
+              <strong>현장 사진 확대 보기</strong>
+              <button type="button" class="modal-close" id="btnCloseLightbox">&times;</button>
+            </div>
+            <img src="${this.lightboxUrl}" style="width:100%;max-height:76vh;object-fit:contain;border-radius:10px;background:#0f172a;" alt="확대 사진">
+          </div>
+        </div>
+      ` : ''}
+    `;
+
+    this.bindAsBuiltMapEvents(pane, drw);
+  }
+
+  renderMapSvg(drw) {
+    const db = this.getDB();
+    const showBg = drw.baseImageUrl && (drw.viewMode === 'hybrid' || drw.viewMode === 'original');
+    const bgOpacity = drw.viewMode === 'hybrid' ? '0.32' : '1';
+    const showReconstructed = drw.viewMode === 'reconstructed' || drw.viewMode === 'hybrid';
+
+    const gridBg = showReconstructed ? `
+      <defs>
+        <pattern id="asbuiltGrid" width="40" height="40" patternUnits="userSpaceOnUse">
+          <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="1"/>
+        </pattern>
+      </defs>
+      <rect width="1000" height="650" fill="#ffffff"/>
+      <rect width="1000" height="650" fill="url(#asbuiltGrid)"/>
+    ` : `<rect width="1000" height="650" fill="#f8fafc"/>`;
+
+    const bgImage = showBg
+      ? `<image href="${drw.baseImageUrl}" x="0" y="0" width="1000" height="650" preserveAspectRatio="xMidYMid meet" opacity="${bgOpacity}"/>`
+      : '';
+
+    const roomsSvg = showReconstructed ? (drw.rooms || []).map(r => {
+      const rx = (r.x / 100) * 1000;
+      const ry = (r.y / 100) * 650;
+      const rw = (r.w / 100) * 1000;
+      const rh = (r.h / 100) * 650;
+      return `
+        <g>
+          <rect x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="12"
+            fill="${escapeHtml(r.color || '#eff6ff')}" fill-opacity="${drw.viewMode === 'hybrid' ? '0.52' : '0.88'}"
+            stroke="#64748b" stroke-width="2" stroke-dasharray="6 4"/>
+          <text x="${rx + 12}" y="${ry + 24}" font-size="15" font-weight="700" fill="#1e293b">${escapeHtml(r.name)}</text>
+        </g>
+      `;
+    }).join('') : '';
+
+    const pipesSvg = showReconstructed ? (drw.pipes || []).map(p => {
+      const x1 = (p.x1 / 100) * 1000;
+      const y1 = (p.y1 / 100) * 650;
+      const x2 = (p.x2 / 100) * 1000;
+      const y2 = (p.y2 / 100) * 650;
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2;
+      const col = PIPE_COLORS[p.system] || '#2563eb';
+      return `
+        <g>
+          <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="${col}" stroke-width="5" stroke-linecap="round" opacity="0.82"/>
+          <circle cx="${x1}" cy="${y1}" r="5" fill="${col}"/>
+          <circle cx="${x2}" cy="${y2}" r="5" fill="${col}"/>
+          ${p.label ? `
+            <rect x="${mx - 44}" y="${my - 22}" width="88" height="18" rx="6" fill="#ffffff" stroke="${col}" stroke-width="1"/>
+            <text x="${mx}" y="${my - 9}" font-size="11" font-weight="700" fill="${col}" text-anchor="middle">${escapeHtml(p.label.slice(0, 12))}</text>
+          ` : ''}
+        </g>
+      `;
+    }).join('') : '';
+
+    const pipePreview = this.pipeStartPt
+      ? `<circle cx="${(this.pipeStartPt.x / 100) * 1000}" cy="${(this.pipeStartPt.y / 100) * 650}" r="8" fill="#1d4ed8" stroke="#fff" stroke-width="2"/>`
+      : '';
+
+    const pinsSvg = (drw.pins || []).map((pin, idx) => {
+      const cx = (pin.x / 100) * 1000;
+      const cy = (pin.y / 100) * 650;
+      const color = this.getPinStatusColor(pin);
+      const isSelected = pin.id === this.selectedPinId;
+      const eq = pin.equipId ? db.equipments.find(e => e.id === pin.equipId) : null;
+      const pCount = eq ? this.getEquipmentPhotos(eq).length : 0;
+      const shortLabel = (eq ? eq.name : pin.label || '메모').slice(0, 13);
+      const badgeMark = pin.verified ? '✓' : '?';
+
+      return `
+        <g class="map-pin-group ${isSelected ? 'selected' : ''}" data-pin-id="${escapeHtml(pin.id)}" style="cursor:${this.mapTool === 'select' ? 'grab' : 'pointer'};touch-action:none;">
+          ${isSelected ? `<circle cx="${cx}" cy="${cy}" r="25" fill="${color}" fill-opacity="0.22" stroke="${color}" stroke-width="2"/>` : ''}
+          <circle cx="${cx}" cy="${cy}" r="17" fill="${color}" stroke="#ffffff" stroke-width="3"/>
+          <text x="${cx}" y="${cy + 5}" font-size="12" font-weight="700" fill="#ffffff" text-anchor="middle">${idx + 1}</text>
+          <circle cx="${cx + 13}" cy="${cy - 13}" r="8" fill="${pin.verified ? '#10b981' : '#f59e0b'}" stroke="#ffffff" stroke-width="1.5"/>
+          <text x="${cx + 13}" y="${cy - 9}" font-size="10" font-weight="700" fill="#ffffff" text-anchor="middle">${badgeMark}</text>
+          ${pCount > 0 ? `
+            <rect x="${cx - 24}" y="${cy - 22}" width="22" height="14" rx="7" fill="#0f172a"/>
+            <text x="${cx - 13}" y="${cy - 12}" font-size="9" font-weight="700" fill="#ffffff" text-anchor="middle">P${pCount}</text>
+          ` : ''}
+          <rect x="${cx - 56}" y="${cy + 20}" width="112" height="20" rx="6" fill="#ffffff" fill-opacity="0.94" stroke="${isSelected ? color : '#cbd5e1'}" stroke-width="${isSelected ? '1.8' : '1'}"/>
+          <text x="${cx}" y="${cy + 34}" font-size="11" font-weight="700" fill="#111827" text-anchor="middle">${escapeHtml(shortLabel)}</text>
+        </g>
+      `;
+    }).join('');
+
+    return `
+      <svg id="asBuiltSvg" viewBox="0 0 1000 650" class="asbuilt-svg" xmlns="http://www.w3.org/2000/svg">
+        ${gridBg}
+        ${bgImage}
+        ${roomsSvg}
+        ${pipesSvg}
+        ${pipePreview}
+        ${pinsSvg}
+      </svg>
+    `;
+  }
+
+  renderSelectedPinInspector(drw, pin, eq) {
+    if (!pin) {
+      return `
+        <h3 class="section-title">도면 정보 · 구역/계통 편집</h3>
+        <div class="field" style="margin-bottom:10px;">
+          <label>도면 제목</label>
+          <div style="display:flex;gap:6px;">
+            <input id="editDrwTitle" class="input" value="${escapeHtml(drw.title)}">
+            <button type="button" class="btn btn-primary btn-sm" id="btnSaveDrwMeta">저장</button>
+          </div>
+        </div>
+        <div class="field" style="margin-bottom:12px;">
+          <label>도면 메모 / 현장 변경사항 요약</label>
+          <textarea id="editDrwSummary" class="textarea" rows="2">${escapeHtml(drw.summary || '')}</textarea>
+        </div>
+        <div class="drive-status-box" style="margin-bottom:12px;">
+          도면 위의 <strong>장비 핀을 클릭</strong>하면 현장 확인 표시, 다중 사진 업로드, 상세·점검표 바로가기가 여기에 표시됩니다.
+        </div>
+        <div style="margin-bottom:10px;">
+          <strong style="font-size:12.5px;color:var(--text-sub);">구역(실) 목록 (${(drw.rooms || []).length})</strong>
+          <div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">
+            ${(drw.rooms || []).map(r => `
+              <div class="mini-item-row">
+                <span>${escapeHtml(r.name)}</span>
+                <button type="button" class="btn btn-danger-soft btn-xs" data-del-room="${escapeHtml(r.id)}">삭제</button>
+              </div>
+            `).join('') || '<div class="field-hint">등록된 구역이 없습니다. [+ 구역(실) 추가]로 그려보세요.</div>'}
+          </div>
+        </div>
+        <div>
+          <strong style="font-size:12.5px;color:var(--text-sub);">배관·계통선 목록 (${(drw.pipes || []).length})</strong>
+          <div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">
+            ${(drw.pipes || []).map(p => `
+              <div class="mini-item-row">
+                <span><i class="leg-dot" style="background:${PIPE_COLORS[p.system] || '#2563eb'};"></i> [${escapeHtml(p.system)}] ${escapeHtml(p.label || '계통선')}</span>
+                <button type="button" class="btn btn-danger-soft btn-xs" data-del-pipe="${escapeHtml(p.id)}">삭제</button>
+              </div>
+            `).join('') || '<div class="field-hint">등록된 계통선이 없습니다.</div>'}
+          </div>
+        </div>
+      `;
+    }
+
+    const photos = eq ? this.getEquipmentPhotos(eq) : [];
+    return `
+      <div class="section-title">
+        <span>${eq ? escapeHtml(eq.name) : escapeHtml(pin.label || '현장 메모 핀')}</span>
+        <button type="button" class="btn btn-secondary btn-xs" id="btnClosePinInspector">도면 정보</button>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+        ${eq ? `<span class="equip-code">${escapeHtml(eq.id)}</span>` : '<span class="badge badge-gray">현장 메모</span>'}
+        <span class="badge ${pin.verified ? 'badge-ok' : 'badge-warn'}">${pin.verified ? '✓ 현장 실측 확인 완료' : '? 도면 기준 미확인'}</span>
+        <span class="badge badge-gray">좌표 ${Math.round(pin.x)}%, ${Math.round(pin.y)}%</span>
+      </div>
+
+      <label class="check-row" style="margin-bottom:10px;">
+        <input type="checkbox" id="chkPinVerified" ${pin.verified ? 'checked' : ''}>
+        <span><strong>현장 실측 확인 완료</strong> (실제 위치와 장비 존재 확인됨)</span>
+      </label>
+
+      ${!eq ? `
+        <div class="field" style="margin-bottom:8px;">
+          <label>메모 제목</label>
+          <input id="inpPinLabel" class="input" value="${escapeHtml(pin.label || '')}">
+        </div>
+      ` : `
+        <div class="drive-status-box" style="margin-bottom:10px;">
+          <div><strong>위치:</strong> ${escapeHtml(eq.location || `${eq.building} ${eq.floor}`)}</div>
+          <div><strong>규격·제조사:</strong> ${escapeHtml(eq.capacity || '-')} / ${escapeHtml(eq.maker || '-')} ${escapeHtml(eq.model || '')}</div>
+        </div>
+      `}
+
+      <div class="field" style="margin-bottom:10px;">
+        <label>현장 위치 메모 (실무자용 안내)</label>
+        <div style="display:flex;gap:6px;">
+          <input id="inpPinNote" class="input" value="${escapeHtml(pin.note || '')}" placeholder="예: 출입구 좌측 벽면, 메인 밸브 옆">
+          <button type="button" class="btn btn-primary btn-sm" id="btnSavePinNote">저장</button>
+        </div>
+      </div>
+
+      ${eq ? `
+        <div style="margin-bottom:12px;">
+          <div class="section-title" style="font-size:13.5px;margin-bottom:8px;">
+            <span>현장 사진 갤러리 (${photos.length}장)</span>
+            <div style="display:flex;gap:6px;">
+              <label class="btn btn-soft btn-xs" style="cursor:pointer;">
+                <span>카메라</span>
+                <input type="file" id="pinPhotoCamera" accept="image/*" capture="environment" style="display:none;">
+              </label>
+              <label class="btn btn-secondary btn-xs" style="cursor:pointer;">
+                <span>갤러리 여러장</span>
+                <input type="file" id="pinPhotoGallery" accept="image/*" multiple style="display:none;">
+              </label>
+            </div>
+          </div>
+          ${photos.length ? `
+            <div class="photo-gallery-grid">
+              ${photos.map(ph => `
+                <div class="photo-thumb-card">
+                  <img src="${ph.dataUrl}" class="photo-thumb-img" data-lightbox-src="${ph.dataUrl}" alt="${escapeHtml(ph.caption || '현장사진')}">
+                  <div class="photo-thumb-foot">
+                    <span class="photo-thumb-cap">${escapeHtml(ph.caption || '현장사진')}</span>
+                    ${!ph.isPrimary ? `<button type="button" class="photo-thumb-del" data-del-pin-photo="${escapeHtml(ph.id)}" title="삭제">&times;</button>` : ''}
+                  </div>
+                </div>
+              `).join('')}
+            </div>
+          ` : `<div class="field-hint">장비 전경·명판·주변 배관 사진을 여러 장 올려두면 도면과 함께 현장을 즉시 파악할 수 있습니다.</div>`}
+        </div>
+
+        <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+          <button type="button" class="btn btn-soft btn-xs" id="btnPinGoDetail">장비 상세·이력</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnPinGoForm1">개별 현황표</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnPinGoForm2">개별 점검표</button>
+        </div>
+      ` : ''}
+
+      <div style="display:flex;justify-content:flex-end;border-top:1px solid var(--border);padding-top:10px;">
+        <button type="button" class="btn btn-danger-soft btn-xs" id="btnRemovePin">도면에서 이 핀 제거</button>
+      </div>
+    `;
+  }
+
+  bindMapTopBarOnly(pane) {
+    const goExtract = document.getElementById('btnGoExtractTab');
+    if (goExtract) goExtract.addEventListener('click', () => this.setSubTab('extract'));
+    const newBlank = document.getElementById('btnNewBlankDrawing');
+    if (newBlank) {
+      newBlank.addEventListener('click', async () => {
+        const db = this.getDB();
+        if (!db.drawings) db.drawings = [];
+        const newDrw = {
+          id: 'drw_' + Date.now(),
+          title: `기계실 현황 도면 #${db.drawings.length + 1}`,
+          floor: 'B1',
+          drawingType: '평면도',
+          sourceFileName: '',
+          baseImageUrl: '',
+          viewMode: 'reconstructed',
+          summary: '직접 작성 중인 실무자 현황 도면',
+          rooms: [{ id: 'rm_' + Date.now(), name: 'B1 기계실', x: 6, y: 10, w: 88, h: 78, color: '#eff6ff' }],
+          pipes: [],
+          pins: [],
+          updatedAt: new Date().toISOString()
+        };
+        db.drawings.unshift(newDrw);
+        this.selectedDrawingId = newDrw.id;
+        this.selectedPinId = null;
+        await this.persistDB();
+        this.showToast('새 빈 현황 도면을 만들었습니다.');
+        this.render();
+      });
+    }
+  }
+
+  bindAsBuiltMapEvents(pane, drw) {
+    this.bindMapTopBarOnly(pane);
+
+    const drwSel = document.getElementById('selectActiveDrawing');
+    if (drwSel) {
+      drwSel.addEventListener('change', () => {
+        this.selectedDrawingId = drwSel.value;
+        this.selectedPinId = null;
+        this.pipeStartPt = null;
+        this.render();
+      });
+    }
+
+    const replaceInput = document.getElementById('replaceBaseImgInput');
+    if (replaceInput) {
+      replaceInput.addEventListener('change', async ev => {
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) return;
+        ev.target.value = '';
+        try {
+          if (isCadFileName(file.name)) {
+            this.showToast(`"${file.name}" CAD 도면을 해독 중입니다...`);
+            const parsed = await parseCadFile(file);
+            const cleanLayers = new Set(parsed.layers.filter(l => l.category !== 'annotation' && !l.off && !l.frozen).map(l => l.rawName));
+            const useLayers = cleanLayers.size ? cleanLayers : parsed.defaultEnabledLayers;
+            const rendered = renderCadToCanvasData(parsed, useLayers, { smartFit: true, showTexts: true, monochromeWalls: false });
+            drw.baseImageUrl = rendered.dataUrl;
+            drw.sourceFileName = file.name;
+          } else {
+            drw.baseImageUrl = await compressImageFile(file, 1600, 0.8);
+          }
+          if (drw.viewMode === 'reconstructed') drw.viewMode = 'hybrid';
+          drw.updatedAt = new Date().toISOString();
+          await this.persistDB();
+          this.showToast('기반 도면 배경을 교체했습니다.');
+          this.render();
+        } catch (err) {
+          this.showToast(`도면 배경 변경 실패: ${err && err.message ? err.message : '파일을 읽지 못했습니다.'}`);
+        }
+      });
+    }
+
+    const btnPrint = document.getElementById('btnPrintAsBuilt');
+    if (btnPrint) {
+      btnPrint.addEventListener('click', () => {
+        document.body.classList.add('print-asbuilt');
+        window.print();
+        setTimeout(() => document.body.classList.remove('print-asbuilt'), 500);
+      });
+    }
+
+    const btnDelDrw = document.getElementById('btnDeleteDrawing');
+    if (btnDelDrw) {
+      btnDelDrw.addEventListener('click', () => {
+        this.openConfirm({
+          title: '현황 도면 삭제',
+          desc: `"${drw.title}" 도면을 삭제할까요? (등록된 장비 데이터는 삭제되지 않고 도면 배치만 삭제됩니다)`,
+          okText: '도면 삭제',
+          onOk: async () => {
+            const db = this.getDB();
+            db.drawings = db.drawings.filter(d => d.id !== drw.id);
+            this.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
+            this.selectedPinId = null;
+            await this.persistDB();
+            this.showToast('도면을 삭제했습니다.');
+            this.render();
+          }
+        });
+      });
+    }
+
+    pane.querySelectorAll('[data-map-view]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        drw.viewMode = btn.dataset.mapView;
+        await this.persistDB();
+        this.render();
+      });
+    });
+
+    pane.querySelectorAll('[data-map-tool]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this.mapTool = btn.dataset.mapTool;
+        this.pipeStartPt = null;
+        this.render();
+      });
+    });
+
+    // SVG Interactions (Click to Add, Pointer Drag to Move Pins)
+    const svg = document.getElementById('asBuiltSvg');
+    if (svg) {
+      const getPctCoords = ev => {
+        const rect = svg.getBoundingClientRect();
+        const x = ((ev.clientX - rect.left) / rect.width) * 100;
+        const y = ((ev.clientY - rect.top) / rect.height) * 100;
+        return {
+          x: Math.max(2, Math.min(98, Math.round(x * 10) / 10)),
+          y: Math.max(3, Math.min(97, Math.round(y * 10) / 10))
+        };
+      };
+
+      // Pin select & drag
+      svg.querySelectorAll('[data-pin-id]').forEach(pinEl => {
+        pinEl.addEventListener('pointerdown', ev => {
+          if (this.mapTool !== 'select') return;
+          ev.stopPropagation();
+          const pinId = pinEl.dataset.pinId;
+          const pin = (drw.pins || []).find(p => p.id === pinId);
+          if (!pin) return;
+          this.selectedPinId = pinId;
+          const startPct = getPctCoords(ev);
+          this.draggingPin = {
+            pin,
+            startX: ev.clientX,
+            startY: ev.clientY,
+            startPct,
+            origX: pin.x,
+            origY: pin.y,
+            moved: false
+          };
+          if (pinEl.setPointerCapture) {
+            try { pinEl.setPointerCapture(ev.pointerId); } catch (_) {}
+          }
+        });
+
+        pinEl.addEventListener('pointermove', ev => {
+          if (!this.draggingPin || this.draggingPin.pin.id !== pinEl.dataset.pinId) return;
+          const dx = Math.abs(ev.clientX - this.draggingPin.startX);
+          const dy = Math.abs(ev.clientY - this.draggingPin.startY);
+          if (dx > 4 || dy > 4) this.draggingPin.moved = true;
+          if (!this.draggingPin.moved) return;
+          ev.preventDefault();
+          const pt = getPctCoords(ev);
+          const nextX = Math.max(2, Math.min(98, this.draggingPin.origX + (pt.x - this.draggingPin.startPct.x)));
+          const nextY = Math.max(3, Math.min(97, this.draggingPin.origY + (pt.y - this.draggingPin.startPct.y)));
+          const tx = ((nextX - this.draggingPin.origX) / 100) * 1000;
+          const ty = ((nextY - this.draggingPin.origY) / 100) * 650;
+          pinEl.setAttribute('transform', `translate(${tx}, ${ty})`);
+        });
+
+        pinEl.addEventListener('pointerup', async ev => {
+          if (!this.draggingPin || this.draggingPin.pin.id !== pinEl.dataset.pinId) return;
+          const drag = this.draggingPin;
+          this.draggingPin = null;
+          if (drag.moved) {
+            const pt = getPctCoords(ev);
+            drag.pin.x = Math.round(Math.max(2, Math.min(98, drag.origX + (pt.x - drag.startPct.x))) * 10) / 10;
+            drag.pin.y = Math.round(Math.max(3, Math.min(97, drag.origY + (pt.y - drag.startPct.y))) * 10) / 10;
+            drw.updatedAt = new Date().toISOString();
+            await this.persistDB();
+            this.showToast('장비 위치를 실제 도면에 반영했습니다.');
+          }
+          this.render();
+        });
+
+        pinEl.addEventListener('pointercancel', () => {
+          if (this.draggingPin && this.draggingPin.pin.id === pinEl.dataset.pinId) {
+            this.draggingPin = null;
+            pinEl.removeAttribute('transform');
+          }
+        });
+      });
+
+      // Canvas click for adding pins / rooms / pipes
+      svg.addEventListener('click', async ev => {
+        if (ev.target.closest('[data-pin-id]') && this.mapTool === 'select') return;
+        const pt = getPctCoords(ev);
+
+        if (this.mapTool === 'add_equip') {
+          const sel = document.getElementById('mapPickEquip');
+          const eqId = sel ? sel.value : '';
+          if (!eqId) { this.showToast('배치할 장비를 먼저 등록해 주세요.'); return; }
+          const eq = this.getDB().equipments.find(e => e.id === eqId);
+          if (!eq) return;
+          const newPin = {
+            id: 'pin_' + Date.now(),
+            equipId: eq.id,
+            label: eq.name,
+            cat: eq.cat,
+            x: pt.x,
+            y: pt.y,
+            verified: true,
+            note: ''
+          };
+          if (!drw.pins) drw.pins = [];
+          drw.pins.push(newPin);
+          this.selectedPinId = newPin.id;
+          this.mapTool = 'select';
+          drw.updatedAt = new Date().toISOString();
+          await this.persistDB();
+          this.showToast(`${eq.name} 핀을 도면에 배치했습니다.`);
+          this.render();
+          return;
+        }
+
+        if (this.mapTool === 'add_memo') {
+          const newPin = {
+            id: 'pin_' + Date.now(),
+            equipId: '',
+            label: '현장 메모',
+            cat: 'ETC',
+            x: pt.x,
+            y: pt.y,
+            verified: true,
+            note: '메인 차단밸브 / 주의 구역'
+          };
+          if (!drw.pins) drw.pins = [];
+          drw.pins.push(newPin);
+          this.selectedPinId = newPin.id;
+          this.mapTool = 'select';
+          drw.updatedAt = new Date().toISOString();
+          await this.persistDB();
+          this.showToast('현장 메모 핀을 추가했습니다. 우측에서 내용을 입력하세요.');
+          this.render();
+          return;
+        }
+
+        if (this.mapTool === 'add_room') {
+          const name = (document.getElementById('mapNewRoomName').value || '구역').trim();
+          const zone = document.getElementById('mapNewRoomZone').value;
+          const w = Math.max(10, Math.min(90, Number(document.getElementById('mapNewRoomW').value) || 30));
+          const h = Math.max(10, Math.min(90, Number(document.getElementById('mapNewRoomH').value) || 30));
+          if (!drw.rooms) drw.rooms = [];
+          drw.rooms.push({
+            id: 'rm_' + Date.now(),
+            name,
+            x: Math.max(2, Math.min(98 - w, pt.x - w / 2)),
+            y: Math.max(2, Math.min(98 - h, pt.y - h / 2)),
+            w,
+            h,
+            color: ZONE_COLORS[zone] || '#eff6ff'
+          });
+          this.mapTool = 'select';
+          drw.updatedAt = new Date().toISOString();
+          await this.persistDB();
+          this.showToast(`"${name}" 구역을 추가했습니다.`);
+          this.render();
+          return;
+        }
+
+        if (this.mapTool === 'add_pipe') {
+          if (!this.pipeStartPt) {
+            this.pipeStartPt = pt;
+            this.render();
+          } else {
+            const system = document.getElementById('mapNewPipeSystem').value || '급수';
+            const label = document.getElementById('mapNewPipeLabel').value.trim() || `${system} 배관`;
+            if (!drw.pipes) drw.pipes = [];
+            drw.pipes.push({
+              id: 'pp_' + Date.now(),
+              label,
+              system,
+              x1: this.pipeStartPt.x,
+              y1: this.pipeStartPt.y,
+              x2: pt.x,
+              y2: pt.y
+            });
+            this.pipeStartPt = null;
+            this.mapTool = 'select';
+            drw.updatedAt = new Date().toISOString();
+            await this.persistDB();
+            this.showToast(`[${system}] 계통선을 추가했습니다.`);
+            this.render();
+          }
+        }
+      });
+    }
+
+    // Table row click -> select pin
+    pane.querySelectorAll('[data-select-pin]').forEach(row => {
+      row.addEventListener('click', () => {
+        this.selectedPinId = row.dataset.selectPin;
+        this.mapTool = 'select';
+        this.render();
+      });
+    });
+
+    // Inspector: Drawing meta / rooms / pipes
+    const btnSaveDrwMeta = document.getElementById('btnSaveDrwMeta');
+    if (btnSaveDrwMeta) {
+      btnSaveDrwMeta.addEventListener('click', async () => {
+        drw.title = document.getElementById('editDrwTitle').value.trim() || drw.title;
+        drw.summary = document.getElementById('editDrwSummary').value.trim();
+        drw.updatedAt = new Date().toISOString();
+        await this.persistDB();
+        this.showToast('도면 정보를 저장했습니다.');
+        this.render();
+      });
+    }
+    pane.querySelectorAll('[data-del-room]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        drw.rooms = (drw.rooms || []).filter(r => r.id !== btn.dataset.delRoom);
+        await this.persistDB();
+        this.render();
+      });
+    });
+    pane.querySelectorAll('[data-del-pipe]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        drw.pipes = (drw.pipes || []).filter(p => p.id !== btn.dataset.delPipe);
+        await this.persistDB();
+        this.render();
+      });
+    });
+
+    // Inspector: Selected pin actions
+    const pin = (drw.pins || []).find(p => p.id === this.selectedPinId);
+    if (pin) {
+      const eq = pin.equipId ? this.getDB().equipments.find(e => e.id === pin.equipId) : null;
+      document.getElementById('btnClosePinInspector').addEventListener('click', () => {
+        this.selectedPinId = null;
+        this.render();
+      });
+      document.getElementById('chkPinVerified').addEventListener('change', async ev => {
+        pin.verified = ev.target.checked;
+        drw.updatedAt = new Date().toISOString();
+        await this.persistDB();
+        this.showToast(pin.verified ? '현장 실측 확인 완료로 표시했습니다.' : '미확인 상태로 변경했습니다.');
+        this.render();
+      });
+      document.getElementById('btnSavePinNote').addEventListener('click', async () => {
+        const lblInp = document.getElementById('inpPinLabel');
+        if (lblInp) pin.label = lblInp.value.trim() || '현장 메모';
+        pin.note = document.getElementById('inpPinNote').value.trim();
+        drw.updatedAt = new Date().toISOString();
+        await this.persistDB();
+        this.showToast('위치 메모를 저장했습니다.');
+        this.render();
+      });
+      document.getElementById('btnRemovePin').addEventListener('click', async () => {
+        drw.pins = (drw.pins || []).filter(p => p.id !== pin.id);
+        this.selectedPinId = null;
+        await this.persistDB();
+        this.showToast('도면에서 핀을 제거했습니다.');
+        this.render();
+      });
+
+      if (eq) {
+        const handleMultiPhotoUpload = async ev => {
+          const files = Array.from(ev.target.files || []);
+          if (!files.length) return;
+          ev.target.value = '';
+          if (!Array.isArray(eq.photos)) eq.photos = [];
+          let added = 0;
+          for (const f of files) {
+            try {
+              const dataUrl = await compressImageFile(f, 960, 0.75);
+              eq.photos.unshift({
+                id: 'ph_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+                caption: f.name.replace(/\.[^.]+$/, '').slice(0, 18) || '현장사진',
+                takenAt: dateISO(0),
+                dataUrl
+              });
+              added++;
+            } catch (_) {}
+          }
+          if (added > 0) {
+            pin.verified = true;
+            await this.persistDB();
+            this.showToast(`현장 사진 ${added}장을 추가하고 현장 확인 완료로 갱신했습니다.`);
+            this.render();
+          }
+        };
+        document.getElementById('pinPhotoCamera').addEventListener('change', handleMultiPhotoUpload);
+        document.getElementById('pinPhotoGallery').addEventListener('change', handleMultiPhotoUpload);
+
+        pane.querySelectorAll('[data-del-pin-photo]').forEach(btn => {
+          btn.addEventListener('click', async ev => {
+            ev.stopPropagation();
+            eq.photos = (eq.photos || []).filter(ph => ph.id !== btn.dataset.delPinPhoto);
+            await this.persistDB();
+            this.showToast('사진을 삭제했습니다.');
+            this.render();
+          });
+        });
+
+        pane.querySelectorAll('[data-lightbox-src]').forEach(img => {
+          img.addEventListener('click', () => {
+            this.lightboxUrl = img.dataset.lightboxSrc;
+            this.render();
+          });
+        });
+
+        document.getElementById('btnPinGoDetail').addEventListener('click', () => this.openEquipmentDetail(eq.id));
+        document.getElementById('btnPinGoForm1').addEventListener('click', () => this.openEquipmentReport('inventory', eq.id));
+        document.getElementById('btnPinGoForm2').addEventListener('click', () => this.openEquipmentReport('checklist', eq.id));
+      }
+    }
+
+    const lbModal = document.getElementById('photoLightboxModal');
+    if (lbModal) {
+      const closeLb = () => { this.lightboxUrl = ''; this.render(); };
+      document.getElementById('btnCloseLightbox').addEventListener('click', closeLb);
+      lbModal.addEventListener('click', ev => { if (ev.target.id === 'photoLightboxModal') closeLb(); });
+    }
+  }
+}

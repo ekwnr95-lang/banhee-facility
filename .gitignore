@@ -1,0 +1,7 @@
+.netlify/
+.env
+.env.*
+facility_db*.json
+*.bak
+Thumbs.db
+.DS_Store
