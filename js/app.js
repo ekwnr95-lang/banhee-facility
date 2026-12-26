@@ -25,6 +25,15 @@ import { FORM1_TEMPLATES } from './inventory-templates.js';
 import { BuildingDrawingController } from './building-drawing.js';
 import { mountDesignSpecEditor, ensureInventorySpec, buildInventorySpecFromValues, countFilledInventorySpec } from './spec-editor.js';
 import {
+  planBulkCodeRegeneration,
+  applyBulkCodeRegeneration,
+  bulkUpdateEquipments,
+  bulkDeleteEquipments,
+  findDuplicateOrMergeGroups,
+  pickRecommendedPrimary,
+  mergeEquipments
+} from './equipment-bulk.js';
+import {
   LAW_VERIFIED_META,
   PRACTICAL_LAW_TIPS,
   PERF_REVIEW_ITEMS,
@@ -63,6 +72,10 @@ let regSpecEditor = null;
 let currentTipIndex = 0;
 let activeLawTab = 'audit';
 let pendingDeleteSiteId = null;
+let bulkMode = false;
+let bulkSelectedIds = new Set();
+let bulkMergeTargetIds = [];
+let bulkMergePrimaryId = '';
 
 // --- Toast ---
 let toastTimer = null;
@@ -164,6 +177,8 @@ async function switchActiveSite(siteId) {
   kpiFilter = 'all';
   buildingFilter = '';
   reportBuildingFilter = '';
+  bulkMode = false;
+  bulkSelectedIds.clear();
   if (buildingCtrl) {
     buildingCtrl.selectedBuildingId = db.buildings[0] ? db.buildings[0].id : null;
     buildingCtrl.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
@@ -212,6 +227,8 @@ async function deleteSiteById(siteId) {
     kpiFilter = 'all';
     buildingFilter = '';
     reportBuildingFilter = '';
+    bulkMode = false;
+    bulkSelectedIds.clear();
     if (buildingCtrl) {
       buildingCtrl.selectedBuildingId = db.buildings[0] ? db.buildings[0].id : null;
       buildingCtrl.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
@@ -327,6 +344,8 @@ async function applyLoadedDB(newDb, fromRemoteSync) {
   db = getActiveSite(rootDB);
   buildingFilter = '';
   reportBuildingFilter = '';
+  bulkMode = false;
+  bulkSelectedIds.clear();
   if (!db.equipments.some(e => e.id === selectedId)) {
     selectedId = db.equipments[0] ? db.equipments[0].id : null;
   }
@@ -874,9 +893,16 @@ function renderEquipCardHtml(e) {
   }
   const totalPhotos = (e.photoDataUrl ? 1 : 0) + (Array.isArray(e.photos) ? e.photos.length : 0);
   if (totalPhotos > 0) badges.push(`<span class="badge badge-gray">사진 ${totalPhotos}장</span>`);
+  if (Number(e.qty) > 1) badges.push(`<span class="badge badge-ok">${escapeHtml(e.qty)}대 (통합)</span>`);
 
+  const isBulkSelected = bulkMode && bulkSelectedIds.has(e.id);
   return `
-    <article class="equip-card" data-open-id="${escapeHtml(e.id)}" role="button" tabindex="0">
+    <article class="equip-card ${bulkMode ? 'bulk-mode' : ''} ${isBulkSelected ? 'bulk-selected' : ''}" data-open-id="${escapeHtml(e.id)}" role="button" tabindex="0">
+      ${bulkMode ? `
+        <div class="equip-bulk-chk-wrap">
+          <input type="checkbox" class="equip-bulk-chk" data-bulk-chk="${escapeHtml(e.id)}" ${isBulkSelected ? 'checked' : ''} aria-label="${escapeHtml(e.name)} 선택">
+        </div>
+      ` : ''}
       <div class="equip-main">
         <div class="equip-top">
           <span class="equip-code">${escapeHtml(e.id)}</span>
@@ -893,21 +919,18 @@ function renderEquipCardHtml(e) {
       <div class="equip-right">
         <span class="badge badge-gray">${escapeHtml(e.cycle)}</span>
         <span class="equip-dday">다음 점검: ${escapeHtml(e.nextCheckDate || '-')} (${formatDday(checkDays)})</span>
+        ${bulkMode ? `<button type="button" class="btn btn-secondary btn-xs" data-bulk-open-detail="${escapeHtml(e.id)}" style="margin-top:4px;">상세 보기</button>` : ''}
       </div>
     </article>
   `;
 }
 
-function renderDashboard() {
-  populateDynamicFilters();
-  renderBuildingOverviewStrip();
-  renderKPIs();
-  renderDashboardLawTip();
-  const q = document.getElementById('searchInput').value.trim().toLowerCase();
-  const fl = document.getElementById('filterFloor').value;
-  const ct = document.getElementById('filterCat').value;
+function getFilteredDashboardEquipments() {
+  const q = (document.getElementById('searchInput')?.value || '').trim().toLowerCase();
+  const fl = document.getElementById('filterFloor')?.value || '';
+  const ct = document.getElementById('filterCat')?.value || '';
 
-  const list = db.equipments.filter(e => {
+  return (db.equipments || []).filter(e => {
     if (buildingFilter && (e.building || '본관') !== buildingFilter) return false;
     if (kpiFilter === 'perf' && e.perfTarget !== '대상') return false;
     if (kpiFilter === 'dueSoon') {
@@ -926,6 +949,429 @@ function renderDashboard() {
     }
     return true;
   });
+}
+
+function syncScopedIdsAfterRename(idMap) {
+  if (!idMap || !idMap.size) return;
+  if (selectedId && idMap.has(selectedId)) selectedId = idMap.get(selectedId);
+  if (currentInventoryScope.startsWith('equip:')) {
+    const oldId = currentInventoryScope.slice(6);
+    if (idMap.has(oldId)) currentInventoryScope = `equip:${idMap.get(oldId)}`;
+  }
+  if (currentChecklistScope.startsWith('equip:')) {
+    const oldId = currentChecklistScope.slice(6);
+    if (idMap.has(oldId)) currentChecklistScope = `equip:${idMap.get(oldId)}`;
+  }
+  const remapped = new Set();
+  bulkSelectedIds.forEach(id => remapped.add(idMap.has(id) ? idMap.get(id) : id));
+  bulkSelectedIds = remapped;
+}
+
+function renderBulkActionBar(visibleList) {
+  const bar = document.getElementById('bulkActionBar');
+  const toggleBtn = document.getElementById('btnToggleBulkMode');
+  if (toggleBtn) {
+    toggleBtn.textContent = bulkMode ? '일괄 관리 중 ✓' : '일괄 관리';
+    toggleBtn.className = bulkMode ? 'btn btn-primary btn-sm' : 'btn btn-soft btn-sm';
+  }
+  if (!bar) return;
+
+  // 존재하지 않는 ID 정리
+  const liveIds = new Set((db.equipments || []).map(e => e.id));
+  Array.from(bulkSelectedIds).forEach(id => { if (!liveIds.has(id)) bulkSelectedIds.delete(id); });
+
+  if (!bulkMode) {
+    bar.style.display = 'none';
+    bar.innerHTML = '';
+    return;
+  }
+
+  const selCount = bulkSelectedIds.size;
+  const visibleIds = visibleList.map(e => e.id);
+  const allVisibleSelected = visibleIds.length > 0 && visibleIds.every(id => bulkSelectedIds.has(id));
+  const dupInfo = findDuplicateOrMergeGroups(visibleList.length ? visibleList : db.equipments);
+
+  bar.style.display = 'flex';
+  bar.innerHTML = `
+    <div class="bulk-bar-top">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <span class="badge badge-primary">일괄 관리 모드</span>
+        <strong style="font-size:13.5px;">선택됨 ${selCount}대</strong>
+        <span style="font-size:12px;color:var(--text-sub);">(현재 표시 ${visibleList.length}대 / 전체 ${db.equipments.length}대)</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        <button type="button" class="btn btn-secondary btn-xs" id="btnBulkSelectVisible" ${visibleIds.length ? '' : 'disabled'}>
+          ${allVisibleSelected ? '표시 목록 선택 해제' : `표시 목록 전체 선택 (${visibleIds.length})`}
+        </button>
+        ${selCount > 0 ? `<button type="button" class="btn btn-secondary btn-xs" id="btnBulkClearSel">선택 초기화</button>` : ''}
+        <button type="button" class="btn btn-soft btn-xs" id="btnBulkFindDup">
+          중복·통합 후보 찾기${dupInfo.totalCandidateGroups ? ` (${dupInfo.totalCandidateGroups})` : ''}
+        </button>
+        <button type="button" class="btn btn-secondary btn-xs" id="btnBulkExit">종료</button>
+      </div>
+    </div>
+    <div class="bulk-bar-actions">
+      <button type="button" class="btn btn-primary btn-sm" id="btnBulkEditOpen" ${selCount >= 1 ? '' : 'disabled'}>일괄 수정·변경 (${selCount})</button>
+      <button type="button" class="btn btn-ok-soft btn-sm" id="btnBulkMergeOpen" ${selCount >= 2 ? '' : 'disabled'} title="2대 이상 선택 시 1개의 대표 장비로 통합">하나로 통합 (${selCount})</button>
+      <button type="button" class="btn btn-secondary btn-sm" id="btnBulkRegenSelected" ${selCount >= 1 ? '' : 'disabled'}>선택 번호 재생성 (${selCount})</button>
+      <button type="button" class="btn btn-danger-soft btn-sm" id="btnBulkDeleteExec" ${selCount >= 1 ? '' : 'disabled'}>일괄 삭제 (${selCount})</button>
+    </div>
+  `;
+
+  document.getElementById('btnBulkSelectVisible')?.addEventListener('click', () => {
+    if (allVisibleSelected) visibleIds.forEach(id => bulkSelectedIds.delete(id));
+    else visibleIds.forEach(id => bulkSelectedIds.add(id));
+    renderDashboard();
+  });
+  document.getElementById('btnBulkClearSel')?.addEventListener('click', () => {
+    bulkSelectedIds.clear();
+    renderDashboard();
+  });
+  document.getElementById('btnBulkFindDup')?.addEventListener('click', () => openBulkMergeModal(true));
+  document.getElementById('btnBulkExit')?.addEventListener('click', () => {
+    bulkMode = false;
+    bulkSelectedIds.clear();
+    renderDashboard();
+  });
+  document.getElementById('btnBulkEditOpen')?.addEventListener('click', () => openBulkEditModal());
+  document.getElementById('btnBulkMergeOpen')?.addEventListener('click', () => openBulkMergeModal(false));
+  document.getElementById('btnBulkRegenSelected')?.addEventListener('click', () => openBulkRegenModal('selected'));
+  document.getElementById('btnBulkDeleteExec')?.addEventListener('click', () => confirmBulkDelete());
+}
+
+// --- Bulk Modals: 1) Code Regeneration ---
+function renderBulkRegenPreview() {
+  const box = document.getElementById('regenPreviewBox');
+  const applyBtn = document.getElementById('btnApplyBulkRegen');
+  if (!box || !applyBtn) return;
+
+  const scope = document.getElementById('regenScope').value;
+  const sortBy = document.getElementById('regenSortBy').value;
+  const mode = document.querySelector('input[name="regenMode"]:checked')?.value || 'mismatch';
+
+  let targetIds = null;
+  if (scope === 'selected') targetIds = Array.from(bulkSelectedIds);
+  else if (scope === 'filtered') targetIds = getFilteredDashboardEquipments().map(e => e.id);
+
+  const plan = planBulkCodeRegeneration(db, { targetIds, mode, sortBy });
+
+  if (!plan.targetCount) {
+    box.innerHTML = `<div class="bulk-preview-head"><span>대상 장비가 없습니다.</span></div>`;
+    applyBtn.disabled = true;
+    applyBtn.textContent = '변경할 번호 없음';
+    return;
+  }
+
+  if (!plan.changes.length) {
+    box.innerHTML = `
+      <div class="bulk-preview-head">
+        <span>대상 <strong>${plan.targetCount}대</strong> 모두 이미 규칙에 맞는 번호를 사용 중입니다.</span>
+        <span class="badge badge-ok">변경 0건</span>
+      </div>
+    `;
+    applyBtn.disabled = true;
+    applyBtn.textContent = '변경할 번호 없음';
+    return;
+  }
+
+  applyBtn.disabled = false;
+  applyBtn.textContent = `번호 일괄 재생성 실행 (${plan.changes.length}대)`;
+  box.innerHTML = `
+    <div class="bulk-preview-head">
+      <span>대상 ${plan.targetCount}대 중 <strong>${plan.changes.length}대 번호 변경</strong> · ${plan.unchangedCount}대 유지</span>
+      ${plan.totalPinUpdates > 0 ? `<span class="badge badge-primary">도면 핀 ${plan.totalPinUpdates}건 자동 연동</span>` : '<span class="badge badge-gray">도면 핀 영향 없음</span>'}
+    </div>
+    <div class="bulk-preview-list">
+      ${plan.changes.map(c => `
+        <div class="bulk-preview-row">
+          <span class="equip-code" style="background:#f1f5f9;color:#475569;text-decoration:line-through;">${escapeHtml(c.oldId)}</span>
+          <span style="font-weight:700;color:var(--primary);">→</span>
+          <span class="equip-code">${escapeHtml(c.newId)}</span>
+          <span style="flex:1;min-width:120px;font-weight:600;">${escapeHtml(c.name)}</span>
+          ${c.pinCount > 0 ? `<span class="badge badge-ok">핀 ${c.pinCount}</span>` : ''}
+        </div>
+      `).join('')}
+    </div>
+  `;
+}
+
+function openBulkRegenModal(initialScope = null) {
+  if (!db.equipments.length) {
+    showToast('등록된 장비가 없습니다.');
+    return;
+  }
+  const scopeSel = document.getElementById('regenScope');
+  const filteredLen = getFilteredDashboardEquipments().length;
+  const selLen = bulkSelectedIds.size;
+  scopeSel.innerHTML = `
+    <option value="all">현재 현장 전체 장비 (${db.equipments.length}대)</option>
+    <option value="filtered">현재 필터·검색 목록만 (${filteredLen}대)</option>
+    ${selLen > 0 ? `<option value="selected">선택된 장비만 (${selLen}대)</option>` : ''}
+  `;
+  if (initialScope === 'selected' && selLen > 0) scopeSel.value = 'selected';
+  else if (initialScope === 'filtered' && filteredLen < db.equipments.length) scopeSel.value = 'filtered';
+  else scopeSel.value = 'all';
+
+  renderBulkRegenPreview();
+  document.getElementById('bulkRegenModal').classList.add('open');
+}
+
+function closeBulkRegenModal() {
+  document.getElementById('bulkRegenModal')?.classList.remove('open');
+}
+
+// --- Bulk Modals: 2) Bulk Edit ---
+function openBulkEditModal() {
+  if (!bulkSelectedIds.size) {
+    showToast('수정할 장비를 먼저 선택해 주세요.');
+    return;
+  }
+  const form = document.getElementById('bulkEditForm');
+  form.reset();
+  document.getElementById('beCat').innerHTML = `<option value="">변경 안 함</option>` + buildCategoryOptionsHtml('');
+  document.getElementById('beAutoRegen').checked = true;
+  document.getElementById('bulkEditSub').textContent = `선택된 ${bulkSelectedIds.size}대 장비의 공통 항목만 한 번에 변경합니다. 비워 둔 항목은 기존 값이 유지됩니다.`;
+  document.getElementById('btnSubmitBulkEdit').textContent = `${bulkSelectedIds.size}대 일괄 수정 적용`;
+  document.getElementById('bulkEditModal').classList.add('open');
+}
+
+function closeBulkEditModal() {
+  document.getElementById('bulkEditModal')?.classList.remove('open');
+}
+
+// --- Bulk Modals: 3) Merge / Deduplicate ---
+function renderBulkMergeModalBody(forceFinder = false) {
+  const body = document.getElementById('bulkMergeBody');
+  if (!body) return;
+
+  const selectedTargets = bulkMergeTargetIds
+    .map(id => db.equipments.find(e => e.id === id))
+    .filter(Boolean);
+
+  if (forceFinder || selectedTargets.length < 2) {
+    const dup = findDuplicateOrMergeGroups(db.equipments);
+    const allGroups = [...dup.exactGroups, ...dup.sameCatGroups];
+    body.innerHTML = `
+      <div class="drive-status-box">
+        <strong>중복·통합 후보 자동 탐색 (${allGroups.length}개 그룹):</strong>
+        같은 건물·층·분류에 중복 등록된 장비나 1식(일괄)으로 통합할 수 있는 동종 설비를 자동으로 모았습니다. 원하는 그룹을 누르면 바로 통합 설정으로 넘어갑니다.
+      </div>
+      ${allGroups.length ? `
+        <div class="merge-cand-list" style="max-height:360px;">
+          ${allGroups.map((g, gIdx) => `
+            <div class="merge-group-card">
+              <div style="flex:1;min-width:200px;">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:4px;">
+                  <span class="badge ${g.kind === 'exact' ? 'badge-warn' : 'badge-primary'}">${g.kind === 'exact' ? '중복·호기 의심' : '동종 설비 묶음'}</span>
+                  <strong>${escapeHtml(g.label)}</strong>
+                  <span class="badge badge-gray">${g.items.length}건</span>
+                </div>
+                <div style="font-size:12px;color:var(--text-sub);line-height:1.45;">
+                  ${g.items.map(e => `<code>${escapeHtml(e.id)}</code> ${escapeHtml(e.name)}`).join(' · ')}
+                </div>
+              </div>
+              <button type="button" class="btn btn-primary btn-xs" data-pick-merge-group="${gIdx}">이 그룹 통합 설정</button>
+            </div>
+          `).join('')}
+        </div>
+      ` : `
+        <div class="empty-state" style="padding:24px;">
+          자동으로 감지된 중복·동종 그룹이 없습니다.<br>
+          대시보드 <strong>일괄 관리 모드</strong>에서 통합하려는 장비 2대 이상을 직접 체크한 뒤 <strong>[하나로 통합]</strong>을 눌러 주세요.
+        </div>
+      `}
+      <div style="display:flex;justify-content:flex-end;">
+        <button type="button" class="btn btn-secondary btn-sm" id="btnMergeFinderClose">닫기</button>
+      </div>
+    `;
+    body.querySelectorAll('[data-pick-merge-group]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const g = allGroups[Number(btn.dataset.pickMergeGroup)];
+        if (!g) return;
+        bulkMergeTargetIds = g.items.map(e => e.id);
+        const rec = pickRecommendedPrimary(g.items);
+        bulkMergePrimaryId = rec ? rec.id : g.items[0].id;
+        renderBulkMergeModalBody(false);
+      });
+    });
+    document.getElementById('btnMergeFinderClose')?.addEventListener('click', closeBulkMergeModal);
+    return;
+  }
+
+  const primary = selectedTargets.find(e => e.id === bulkMergePrimaryId) || pickRecommendedPrimary(selectedTargets);
+  bulkMergePrimaryId = primary.id;
+  const totalQtySum = selectedTargets.reduce((sum, e) => sum + (Number(e.qty) || 1), 0);
+  const keepQty = Number(primary.qty) || 1;
+  const recommended = pickRecommendedPrimary(selectedTargets);
+
+  body.innerHTML = `
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+      <strong style="font-size:13.5px;">1. 기준(대표) 장비 선택 (${selectedTargets.length}건 → 1건 통합)</strong>
+      <button type="button" class="btn btn-secondary btn-xs" id="btnMergeBackToFinder">다른 중복 후보 보기</button>
+    </div>
+
+    <div class="merge-cand-list">
+      ${selectedTargets.map(eq => {
+        const specCnt = countFilledInventorySpec(eq.inventorySpec).total;
+        const logCnt = (eq.logs || []).length;
+        const photoCnt = (eq.photoDataUrl ? 1 : 0) + (Array.isArray(eq.photos) ? eq.photos.length : 0);
+        const isPrimary = eq.id === primary.id;
+        const isRec = recommended && recommended.id === eq.id;
+        return `
+          <label class="bulk-radio-card">
+            <input type="radio" name="mergePrimaryId" value="${escapeHtml(eq.id)}" ${isPrimary ? 'checked' : ''}>
+            <div style="flex:1;min-width:0;">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <span class="equip-code">${escapeHtml(eq.id)}</span>
+                <strong>${escapeHtml(eq.name)}</strong>
+                ${isRec ? '<span class="badge badge-ok">추천 기준</span>' : ''}
+                <span class="badge badge-gray">${escapeHtml(eq.qty || 1)}대</span>
+              </div>
+              <div style="font-size:12px;color:var(--text-sub);margin-top:3px;">
+                ${escapeHtml(eq.location || `${eq.building} ${eq.floor}`)} · ${escapeHtml(eq.capacity || '규격 미기입')} · 현황표 ${specCnt}항목 · 이력 ${logCnt}건 · 사진 ${photoCnt}장
+              </div>
+            </div>
+          </label>
+        `;
+      }).join('')}
+    </div>
+
+    <div class="form-grid">
+      <div class="field full">
+        <label for="mergeResultName">2. 통합 후 설비명</label>
+        <input id="mergeResultName" class="input" value="${escapeHtml(primary.name)}" placeholder="예: 지하1층 팬코일유닛 (일괄)">
+      </div>
+      <div class="field full">
+        <label>3. 수량(qty) 통합 방식</label>
+        <div class="bulk-radio-grid">
+          <label class="bulk-radio-card">
+            <input type="radio" name="mergeQtyMode" value="sum" checked>
+            <div>
+              <strong>수량 합산 → 총 ${totalQtySum}대 (1식·일괄 통합)</strong>
+              <div class="field-hint" style="margin:2px 0 0;">동종 소형장비(FCU·팬 등) 여러 대를 하나로 묶어 관리할 때 적합합니다.</div>
+            </div>
+          </label>
+          <label class="bulk-radio-card">
+            <input type="radio" name="mergeQtyMode" value="keep">
+            <div>
+              <strong>대표 수량 유지 → ${keepQty}대 (중복 제거)</strong>
+              <div class="field-hint" style="margin:2px 0 0;">같은 장비가 도면·일람표에서 중복 등록된 것을 정리할 때 적합합니다.</div>
+            </div>
+          </label>
+        </div>
+      </div>
+      <div class="field full">
+        <label>4. 데이터 보존 · 통합 옵션</label>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:6px;">
+          <label class="check-row"><input type="checkbox" id="chkMergeSpecs" checked><span>제원 · 법정 현황표([별지 제1호]) 빈 칸 보완</span></label>
+          <label class="check-row"><input type="checkbox" id="chkMergeHistory" checked><span>점검·수리 이력 및 부속 교체 주기 통합</span></label>
+          <label class="check-row"><input type="checkbox" id="chkMergePhotos" checked><span>명판·현장 사진 갤러리 손실 없이 통합</span></label>
+          <label class="check-row"><input type="checkbox" id="chkMergeChecklists" checked><span>개별 점검표([별지 제2호]) 빈 기간 병합</span></label>
+          <label class="check-row"><input type="checkbox" id="chkMergeRelinkPins" checked><span>도면 핀을 대표 장비(${escapeHtml(primary.id)})로 자동 재연결</span></label>
+        </div>
+      </div>
+    </div>
+
+    <div class="drive-status-box ok" style="font-size:12px;">
+      통합 실행 시 <strong>${escapeHtml(primary.id)}</strong> 1건만 남고 나머지 <strong>${selectedTargets.length - 1}건</strong>의 기록·사진·도면 핀이 안전하게 합쳐지며, 타임라인과 비고에 통합 원본 번호가 기록됩니다.
+    </div>
+
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button type="button" class="btn btn-secondary btn-sm" id="btnCancelBulkMerge">취소</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btnExecBulkMerge">${selectedTargets.length}건 → 1건 통합 실행</button>
+    </div>
+  `;
+
+  document.getElementById('btnMergeBackToFinder')?.addEventListener('click', () => renderBulkMergeModalBody(true));
+  document.getElementById('btnCancelBulkMerge')?.addEventListener('click', closeBulkMergeModal);
+  body.querySelectorAll('input[name="mergePrimaryId"]').forEach(r => {
+    r.addEventListener('change', () => {
+      bulkMergePrimaryId = r.value;
+      renderBulkMergeModalBody(false);
+    });
+  });
+
+  document.getElementById('btnExecBulkMerge')?.addEventListener('click', async () => {
+    const mergedName = document.getElementById('mergeResultName')?.value.trim() || primary.name;
+    const qtyMode = document.querySelector('input[name="mergeQtyMode"]:checked')?.value || 'sum';
+    try {
+      const res = mergeEquipments(db, {
+        targetIds: bulkMergeTargetIds,
+        primaryId: bulkMergePrimaryId,
+        mergedName,
+        qtyMode,
+        mergeSpecs: document.getElementById('chkMergeSpecs')?.checked !== false,
+        mergeHistory: document.getElementById('chkMergeHistory')?.checked !== false,
+        mergePhotos: document.getElementById('chkMergePhotos')?.checked !== false,
+        mergeChecklists: document.getElementById('chkMergeChecklists')?.checked !== false,
+        relinkPins: document.getElementById('chkMergeRelinkPins')?.checked !== false
+      });
+      res.mergedIds.forEach(oldId => {
+        bulkSelectedIds.delete(oldId);
+        if (selectedId === oldId) selectedId = res.primary.id;
+        if (currentInventoryScope === `equip:${oldId}`) currentInventoryScope = `equip:${res.primary.id}`;
+        if (currentChecklistScope === `equip:${oldId}`) currentChecklistScope = `equip:${res.primary.id}`;
+      });
+      bulkSelectedIds.add(res.primary.id);
+      await persistDB();
+      closeBulkMergeModal();
+      renderDashboard();
+      updateCodePreview();
+      const extraParts = [];
+      if (res.relinkedPinCount) extraParts.push(`도면 핀 ${res.relinkedPinCount}건 재연결`);
+      if (res.mergedPhotoCount) extraParts.push(`사진 ${res.mergedPhotoCount}장 보존`);
+      showToast(`장비 ${res.removedCount + 1}건을 [${res.primary.id}] (${res.primary.qty}대)로 통합했습니다.${extraParts.length ? ' · ' + extraParts.join(', ') : ''}`);
+    } catch (err) {
+      showToast(err && err.message ? err.message : '장비 통합 중 오류가 발생했습니다.');
+    }
+  });
+}
+
+function openBulkMergeModal(forceFinder = false) {
+  bulkMergeTargetIds = Array.from(bulkSelectedIds);
+  const picked = bulkMergeTargetIds.map(id => db.equipments.find(e => e.id === id)).filter(Boolean);
+  const rec = pickRecommendedPrimary(picked);
+  bulkMergePrimaryId = rec ? rec.id : (picked[0] ? picked[0].id : '');
+  renderBulkMergeModalBody(forceFinder);
+  document.getElementById('bulkMergeModal').classList.add('open');
+}
+
+function closeBulkMergeModal() {
+  document.getElementById('bulkMergeModal')?.classList.remove('open');
+}
+
+function confirmBulkDelete() {
+  const ids = Array.from(bulkSelectedIds);
+  if (!ids.length) return;
+  const targets = ids.map(id => db.equipments.find(e => e.id === id)).filter(Boolean);
+  const previewNames = targets.slice(0, 5).map(e => `${e.id}(${e.name})`).join(', ');
+  const more = targets.length > 5 ? ` 외 ${targets.length - 5}대` : '';
+  openConfirm({
+    title: `선택 장비 ${targets.length}대 일괄 삭제`,
+    desc: `${previewNames}${more} 장비와 연결된 모든 이력·부속·도면 핀을 영구 삭제합니다. 계속할까요?`,
+    okText: `${targets.length}대 영구 삭제`,
+    onOk: async () => {
+      const res = bulkDeleteEquipments(db, ids);
+      bulkSelectedIds.clear();
+      if (res.deletedIds.includes(selectedId)) {
+        selectedId = db.equipments[0] ? db.equipments[0].id : null;
+      }
+      await persistDB();
+      renderDashboard();
+      updateCodePreview();
+      showToast(`장비 ${res.deletedCount}대 일괄 삭제 완료${res.removedPinCount ? ` (도면 핀 ${res.removedPinCount}건 함께 정리)` : ''}`);
+    }
+  });
+}
+
+function renderDashboard() {
+  populateDynamicFilters();
+  renderBuildingOverviewStrip();
+  renderKPIs();
+  renderDashboardLawTip();
+
+  const list = getFilteredDashboardEquipments();
+  renderBulkActionBar(list);
 
   const wrap = document.getElementById('equipList');
   if (!db.equipments.length) {
@@ -960,6 +1406,7 @@ function renderDashboard() {
         (meta.floorsUnder || meta.floorsAbove) ? `B${meta.floorsUnder || 0}~${meta.floorsAbove || 0}F` : '',
         meta.mainUse || ''
       ].filter(Boolean).join(' · ');
+      const allBldSelected = bulkMode && items.every(e => bulkSelectedIds.has(e.id));
       sections.push(`
         <div class="bld-group-section">
           <div class="bld-group-head">
@@ -968,7 +1415,10 @@ function renderDashboard() {
               <span class="badge badge-primary">${items.length}대</span>
               ${metaDesc ? `<span class="bld-group-meta">${escapeHtml(metaDesc)}</span>` : ''}
             </div>
-            <button type="button" class="btn btn-secondary btn-xs" data-focus-bld="${escapeHtml(bName)}">이 동만 보기</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${bulkMode ? `<button type="button" class="btn btn-soft btn-xs" data-bulk-select-bld="${escapeHtml(bName)}">${allBldSelected ? '이 동 선택 해제' : '이 동 전체 선택'}</button>` : ''}
+              <button type="button" class="btn btn-secondary btn-xs" data-focus-bld="${escapeHtml(bName)}">이 동만 보기</button>
+            </div>
           </div>
           <div class="equip-list">${items.map(renderEquipCardHtml).join('')}</div>
         </div>
@@ -983,18 +1433,55 @@ function renderDashboard() {
         renderDashboard();
       });
     });
+    wrap.querySelectorAll('[data-bulk-select-bld]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const targetBld = btn.dataset.bulkSelectBld;
+        const bldItems = list.filter(e => (e.building || '본관') === targetBld);
+        const allSel = bldItems.every(e => bulkSelectedIds.has(e.id));
+        bldItems.forEach(e => {
+          if (allSel) bulkSelectedIds.delete(e.id);
+          else bulkSelectedIds.add(e.id);
+        });
+        renderDashboard();
+      });
+    });
   } else {
     wrap.innerHTML = list.map(renderEquipCardHtml).join('');
   }
 
-  wrap.querySelectorAll('.equip-card').forEach(card => {
-    const open = () => {
-      selectedId = card.dataset.openId;
+  wrap.querySelectorAll('[data-bulk-open-detail]').forEach(btn => {
+    btn.addEventListener('click', ev => {
+      ev.stopPropagation();
+      selectedId = btn.dataset.bulkOpenDetail;
       switchView('detail');
+    });
+  });
+
+  wrap.querySelectorAll('[data-bulk-chk]').forEach(chk => {
+    chk.addEventListener('click', ev => ev.stopPropagation());
+    chk.addEventListener('change', () => {
+      const id = chk.dataset.bulkChk;
+      if (chk.checked) bulkSelectedIds.add(id);
+      else bulkSelectedIds.delete(id);
+      renderDashboard();
+    });
+  });
+
+  wrap.querySelectorAll('.equip-card').forEach(card => {
+    const id = card.dataset.openId;
+    const onActivate = () => {
+      if (bulkMode) {
+        if (bulkSelectedIds.has(id)) bulkSelectedIds.delete(id);
+        else bulkSelectedIds.add(id);
+        renderDashboard();
+      } else {
+        selectedId = id;
+        switchView('detail');
+      }
     };
-    card.addEventListener('click', open);
+    card.addEventListener('click', onActivate);
     card.addEventListener('keydown', ev => {
-      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); onActivate(); }
     });
   });
 }
@@ -2504,6 +2991,99 @@ function bindEvents() {
     });
   }
 
+  // Bulk Mode & Code Regeneration Toolbar Buttons
+  document.getElementById('btnToggleBulkMode')?.addEventListener('click', () => {
+    bulkMode = !bulkMode;
+    if (!bulkMode) bulkSelectedIds.clear();
+    renderDashboard();
+  });
+  document.getElementById('btnOpenRegenCodeModal')?.addEventListener('click', () => {
+    openBulkRegenModal(bulkSelectedIds.size > 0 ? 'selected' : 'all');
+  });
+
+  // Bulk Code Regeneration Modal Events
+  document.getElementById('btnCloseBulkRegen')?.addEventListener('click', closeBulkRegenModal);
+  document.getElementById('btnCancelBulkRegen')?.addEventListener('click', closeBulkRegenModal);
+  document.getElementById('bulkRegenModal')?.addEventListener('click', ev => {
+    if (ev.target.id === 'bulkRegenModal') closeBulkRegenModal();
+  });
+  ['regenScope', 'regenSortBy'].forEach(id => {
+    document.getElementById(id)?.addEventListener('change', renderBulkRegenPreview);
+  });
+  document.querySelectorAll('input[name="regenMode"]').forEach(r => {
+    r.addEventListener('change', renderBulkRegenPreview);
+  });
+  document.getElementById('btnApplyBulkRegen')?.addEventListener('click', async () => {
+    const scope = document.getElementById('regenScope').value;
+    const sortBy = document.getElementById('regenSortBy').value;
+    const mode = document.querySelector('input[name="regenMode"]:checked')?.value || 'mismatch';
+    const recordLog = Boolean(document.getElementById('chkRegenRecordLog')?.checked);
+
+    let targetIds = null;
+    if (scope === 'selected') targetIds = Array.from(bulkSelectedIds);
+    else if (scope === 'filtered') targetIds = getFilteredDashboardEquipments().map(e => e.id);
+
+    const res = applyBulkCodeRegeneration(db, { targetIds, mode, sortBy, recordLog });
+    if (!res.changedCount) {
+      showToast('변경할 장비 번호가 없습니다.');
+      return;
+    }
+    syncScopedIdsAfterRename(res.idMap);
+    await persistDB();
+    closeBulkRegenModal();
+    renderDashboard();
+    updateCodePreview();
+    if (activeView === 'building' && buildingCtrl) buildingCtrl.render();
+    showToast(`장비 번호 ${res.changedCount}대 일괄 재생성 완료${res.updatedPinCount ? ` · 도면 핀 ${res.updatedPinCount}건 자동 연동` : ''}`);
+  });
+
+  // Bulk Edit Modal Events
+  document.getElementById('btnCloseBulkEdit')?.addEventListener('click', closeBulkEditModal);
+  document.getElementById('btnCancelBulkEdit')?.addEventListener('click', closeBulkEditModal);
+  document.getElementById('bulkEditModal')?.addEventListener('click', ev => {
+    if (ev.target.id === 'bulkEditModal') closeBulkEditModal();
+  });
+  document.getElementById('bulkEditForm')?.addEventListener('submit', async ev => {
+    ev.preventDefault();
+    const fd = new FormData(ev.target);
+    const patch = {
+      building: fd.get('building'),
+      floor: fd.get('floor'),
+      cat: fd.get('cat'),
+      location: fd.get('location'),
+      maker: fd.get('maker'),
+      model: fd.get('model'),
+      cycle: fd.get('cycle'),
+      nextCheckDate: fd.get('nextCheckDate'),
+      perfTarget: fd.get('perfTarget'),
+      qty: fd.get('qty') ? Number(fd.get('qty')) : undefined,
+      ref: fd.get('ref'),
+      refMode: fd.get('refMode') || 'append'
+    };
+    const autoRegenerateCodes = Boolean(document.getElementById('beAutoRegen')?.checked);
+    const res = bulkUpdateEquipments(db, bulkSelectedIds, patch, { autoRegenerateCodes });
+    if (!res.updatedCount) {
+      showToast('변경할 항목을 하나 이상 입력하거나 선택해 주세요.');
+      return;
+    }
+    syncScopedIdsAfterRename(res.idMap);
+    await persistDB();
+    populateBuildingSuggestions();
+    closeBulkEditModal();
+    renderDashboard();
+    updateCodePreview();
+    const extras = [];
+    if (res.regeneratedCount) extras.push(`번호 ${res.regeneratedCount}대 자동 재생성`);
+    if (res.updatedPinCount) extras.push(`도면 핀 ${res.updatedPinCount}건 연동`);
+    showToast(`선택 장비 ${res.updatedCount}대 일괄 수정 완료${extras.length ? ' · ' + extras.join(', ') : ''}`);
+  });
+
+  // Bulk Merge Modal Events
+  document.getElementById('btnCloseBulkMerge')?.addEventListener('click', closeBulkMergeModal);
+  document.getElementById('bulkMergeModal')?.addEventListener('click', ev => {
+    if (ev.target.id === 'bulkMergeModal') closeBulkMergeModal();
+  });
+
   // Code preview & Register Statutory Form 1 Table Editor
   regSpecEditor = mountDesignSpecEditor({
     container: document.getElementById('regDesignSpecMount'),
@@ -2971,6 +3551,9 @@ function bindEvents() {
     if (ev.key !== 'Escape') return;
     if (document.getElementById('confirmModal').classList.contains('open')) closeConfirm(true);
     else if (document.getElementById('appLightboxModal') && document.getElementById('appLightboxModal').classList.contains('open')) closeAppLightbox();
+    else if (document.getElementById('bulkMergeModal') && document.getElementById('bulkMergeModal').classList.contains('open')) closeBulkMergeModal();
+    else if (document.getElementById('bulkEditModal') && document.getElementById('bulkEditModal').classList.contains('open')) closeBulkEditModal();
+    else if (document.getElementById('bulkRegenModal') && document.getElementById('bulkRegenModal').classList.contains('open')) closeBulkRegenModal();
     else if (document.getElementById('qrScannerModal').classList.contains('open')) closeQrScannerModal();
     else if (document.getElementById('qrLabelModal').classList.contains('open')) closeQrLabelModal();
     else if (document.getElementById('lawGuideModal') && document.getElementById('lawGuideModal').classList.contains('open')) closeLawGuideModal();
@@ -3442,6 +4025,55 @@ async function bootstrap() {
   renderDashboard();
   updateCodePreview();
   handleHashNavigation();
+
+  // 대량 장비 일괄 처리용 공개 메소드 (UI 및 콘솔/스크립트 공용)
+  window.banheeBulk = {
+    findDuplicates: () => findDuplicateOrMergeGroups(db.equipments),
+    planRegenerateCodes: (options = {}) => planBulkCodeRegeneration(db, options),
+    regenerateCodes: async (options = {}) => {
+      const res = applyBulkCodeRegeneration(db, options);
+      if (res.changedCount) {
+        syncScopedIdsAfterRename(res.idMap);
+        await persistDB();
+        renderDashboard();
+        updateCodePreview();
+      }
+      return res;
+    },
+    update: async (targetIds, patch = {}, options = {}) => {
+      const res = bulkUpdateEquipments(db, targetIds, patch, options);
+      if (res.updatedCount) {
+        syncScopedIdsAfterRename(res.idMap);
+        await persistDB();
+        populateBuildingSuggestions();
+        renderDashboard();
+        updateCodePreview();
+      }
+      return res;
+    },
+    remove: async targetIds => {
+      const res = bulkDeleteEquipments(db, targetIds);
+      if (res.deletedCount) {
+        res.deletedIds.forEach(id => bulkSelectedIds.delete(id));
+        if (res.deletedIds.includes(selectedId)) selectedId = db.equipments[0] ? db.equipments[0].id : null;
+        await persistDB();
+        renderDashboard();
+        updateCodePreview();
+      }
+      return res;
+    },
+    merge: async (options = {}) => {
+      const res = mergeEquipments(db, options);
+      res.mergedIds.forEach(oldId => {
+        bulkSelectedIds.delete(oldId);
+        if (selectedId === oldId) selectedId = res.primary.id;
+      });
+      await persistDB();
+      renderDashboard();
+      updateCodePreview();
+      return res;
+    }
+  };
 }
 
 bootstrap();

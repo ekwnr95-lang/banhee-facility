@@ -1693,6 +1693,138 @@ details.guide-box li { margin-bottom: 4px; }
   padding: 10px 12px; border-radius: 10px;
   background: var(--surface-sub); border: 1px solid var(--border);
 }
+
+/* Bulk Equipment Management (v1.6.0) */
+.toolbar-bulk-btns {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.bulk-action-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 14px;
+  margin-bottom: 12px;
+  border-radius: var(--radius);
+  background: linear-gradient(135deg, #eff6ff 0%, #f8fafc 100%);
+  border: 1.5px solid #93c5fd;
+  box-shadow: 0 2px 8px rgba(37, 99, 235, 0.08);
+}
+.bulk-bar-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.bulk-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.equip-card.bulk-mode {
+  cursor: pointer;
+}
+.equip-card.bulk-selected {
+  border-color: var(--primary);
+  background: #eff6ff;
+  box-shadow: 0 0 0 2px rgba(37, 99, 235, 0.14);
+}
+.equip-bulk-chk-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-right: 4px;
+  flex-shrink: 0;
+}
+.equip-bulk-chk {
+  width: 19px;
+  height: 19px;
+  accent-color: var(--primary);
+  cursor: pointer;
+}
+.bulk-radio-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 8px;
+}
+.bulk-radio-card {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1.5px solid var(--border);
+  background: var(--surface-sub);
+  cursor: pointer;
+  font-size: 13px;
+}
+.bulk-radio-card:has(input:checked) {
+  border-color: var(--primary);
+  background: #eff6ff;
+}
+.bulk-radio-card input {
+  margin-top: 3px;
+  accent-color: var(--primary);
+  flex-shrink: 0;
+}
+.bulk-preview-box {
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #fff;
+  overflow: hidden;
+}
+.bulk-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  background: var(--surface-sub);
+  border-bottom: 1px solid var(--border);
+  font-size: 12.5px;
+}
+.bulk-preview-list {
+  max-height: 220px;
+  overflow-y: auto;
+}
+.bulk-preview-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 12px;
+  border-bottom: 1px solid #f1f5f9;
+  font-size: 12.5px;
+}
+.bulk-preview-row:last-child { border-bottom: 0; }
+.merge-cand-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+}
+.merge-group-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-sub);
+}
+@media (max-width: 767px) {
+  .toolbar-bulk-btns { width: 100%; }
+  .toolbar-bulk-btns .btn { flex: 1; }
+  .bulk-bar-actions .btn { flex: 1 1 auto; }
+}
 @media (max-width: 767px) {
   .law-tip-bar { padding: 11px 12px; gap: 8px; }
   .law-tip-actions { width: 100%; }

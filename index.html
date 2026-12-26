@@ -9,11 +9,11 @@
   <meta name="apple-mobile-web-app-title" content="반희설비">
   <meta name="description" content="반희설비 · 기계설비유지관리자 전용 오프라인 PWA · 명판 AI 스캔 · 건축물·DWG 도면 · 법정 서식 출력 · Google Drive DB 동기화">
   <title>반희설비 · 기계설비 유지관리 PWA</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=1.5.0">
+  <link rel="manifest" href="./manifest.webmanifest?v=1.6.0">
   <link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png?v=1.1.0">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=1.1.0">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png?v=1.1.0">
-  <link rel="stylesheet" href="./css/styles.css?v=1.5.0">
+  <link rel="stylesheet" href="./css/styles.css?v=1.6.0">
 </head>
 <body>
 <div class="app-shell">
@@ -180,7 +180,13 @@
           <input type="checkbox" id="chkGroupByBuilding" checked>
           <span>동별 묶어보기</span>
         </label>
+        <div class="toolbar-bulk-btns">
+          <button type="button" class="btn btn-soft btn-sm" id="btnToggleBulkMode">일괄 관리</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="btnOpenRegenCodeModal" title="건물·층·분류 기준 장비번호 일괄 재생성">번호 일괄 재생성</button>
+        </div>
       </div>
+
+      <div id="bulkActionBar" class="bulk-action-bar" style="display:none;" aria-label="장비 일괄 작업 도구"></div>
 
       <div id="equipList" class="equip-list"></div>
     </section>
@@ -749,6 +755,178 @@
     </div>
 
     <div id="lawGuideBody" class="law-guide-body"></div>
+  </div>
+</div>
+
+<!-- Bulk Equipment Code Regeneration Modal -->
+<div id="bulkRegenModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="bulkRegenTitle">
+  <div class="modal-card" style="max-width:700px;">
+    <div class="modal-head">
+      <div>
+        <h2 class="modal-title" id="bulkRegenTitle">장비 번호 일괄 재생성</h2>
+        <div class="modal-sub">건물-층-분류-순번 규칙에 맞춰 장비 번호를 정리하며, 도면 핀 연결도 자동 동기화됩니다.</div>
+      </div>
+      <button type="button" class="modal-close" id="btnCloseBulkRegen" aria-label="닫기">&times;</button>
+    </div>
+
+    <div class="form-grid">
+      <div class="field">
+        <label for="regenScope">적용 대상</label>
+        <select id="regenScope" class="select">
+          <option value="all">현재 현장 전체 장비</option>
+          <option value="filtered">현재 필터·검색 목록만</option>
+          <option value="selected">선택된 장비만</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="regenSortBy">그룹 내 연번 정렬 기준</label>
+        <select id="regenSortBy" class="select">
+          <option value="name">설비명 순 (#1, #2 자연정렬)</option>
+          <option value="id">기존 장비번호 순</option>
+        </select>
+      </div>
+      <div class="field full">
+        <label>재생성 방식</label>
+        <div class="bulk-radio-grid">
+          <label class="bulk-radio-card">
+            <input type="radio" name="regenMode" value="mismatch" checked>
+            <div>
+              <strong>불일치·중복 번호만 정비 (권장)</strong>
+              <div class="field-hint" style="margin:2px 0 0;">건물·층·분류가 바뀌어 번호 접두사가 맞지 않는 장비만 새 번호를 부여합니다. 기존 QR 라벨을 최대한 유지합니다.</div>
+            </div>
+          </label>
+          <label class="bulk-radio-card">
+            <input type="radio" name="regenMode" value="all">
+            <div>
+              <strong>01번부터 전체 연번 재정렬</strong>
+              <div class="field-hint" style="margin:2px 0 0;">삭제·통합으로 빈 번호를 없애고 건물-층-분류별 <code>01, 02, 03…</code>으로 깔끔하게 다시 매깁니다.</div>
+            </div>
+          </label>
+        </div>
+      </div>
+      <div class="field full">
+        <label class="check-row">
+          <input type="checkbox" id="chkRegenRecordLog">
+          <span>번호 변경 이력을 각 장비 타임라인 메모에 함께 기록</span>
+        </label>
+      </div>
+    </div>
+
+    <div id="regenPreviewBox" class="bulk-preview-box"></div>
+
+    <div class="drive-status-box warn" style="font-size:12px;">
+      도면 핀(<code>equipId</code>) 연결은 자동으로 새 번호로 갱신됩니다. 다만 이미 현장에 인쇄·부착한 QR 라벨이 있다면 번호가 바뀐 장비만 다시 출력해 주세요.
+    </div>
+
+    <div style="display:flex;justify-content:flex-end;gap:8px;">
+      <button type="button" class="btn btn-secondary btn-sm" id="btnCancelBulkRegen">취소</button>
+      <button type="button" class="btn btn-primary btn-sm" id="btnApplyBulkRegen">번호 일괄 재생성 실행</button>
+    </div>
+  </div>
+</div>
+
+<!-- Bulk Edit Equipment Modal -->
+<div id="bulkEditModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="bulkEditTitle">
+  <div class="modal-card" style="max-width:680px;">
+    <div class="modal-head">
+      <div>
+        <h2 class="modal-title" id="bulkEditTitle">선택 장비 일괄 수정 · 변경</h2>
+        <div class="modal-sub" id="bulkEditSub">선택된 장비의 공통 항목만 한 번에 변경합니다. 비워 둔 항목은 기존 값이 유지됩니다.</div>
+      </div>
+      <button type="button" class="modal-close" id="btnCloseBulkEdit" aria-label="닫기">&times;</button>
+    </div>
+
+    <form id="bulkEditForm" style="display:flex;flex-direction:column;gap:12px;">
+      <div class="form-grid">
+        <div class="field">
+          <label for="beBuilding">건물 (동)</label>
+          <input id="beBuilding" name="building" class="input" list="buildingSuggestions" placeholder="변경 안 함">
+        </div>
+        <div class="field">
+          <label for="beFloor">설치 층</label>
+          <input id="beFloor" name="floor" class="input" list="floorSuggestions" placeholder="변경 안 함 (예: B1, RF)">
+        </div>
+        <div class="field">
+          <label for="beCat">설비 분류 (별표 1)</label>
+          <select id="beCat" name="cat" class="select"></select>
+        </div>
+        <div class="field">
+          <label for="beLocation">설치 위치 (실명)</label>
+          <input id="beLocation" name="location" class="input" placeholder="변경 안 함 (예: B1 기계실)">
+        </div>
+        <div class="field">
+          <label for="beMaker">제조사</label>
+          <input id="beMaker" name="maker" class="input" placeholder="변경 안 함">
+        </div>
+        <div class="field">
+          <label for="beModel">모델명</label>
+          <input id="beModel" name="model" class="input" placeholder="변경 안 함">
+        </div>
+        <div class="field">
+          <label for="beCycle">점검 주기</label>
+          <select id="beCycle" name="cycle" class="select">
+            <option value="">변경 안 함</option>
+            <option value="반기 1회">반기 1회</option>
+            <option value="분기 1회">분기 1회</option>
+            <option value="월 1회">월 1회</option>
+            <option value="연 1회">연 1회</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="beNextCheckDate">다음 점검 예정일</label>
+          <input id="beNextCheckDate" name="nextCheckDate" type="date" class="input">
+        </div>
+        <div class="field">
+          <label for="bePerfTarget">성능점검 대상</label>
+          <select id="bePerfTarget" name="perfTarget" class="select">
+            <option value="">변경 안 함</option>
+            <option value="대상">대상</option>
+            <option value="비대상">비대상</option>
+            <option value="확인필요">확인필요</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="beQty">수량 (대)</label>
+          <input id="beQty" name="qty" type="number" min="1" class="input" placeholder="변경 안 함">
+        </div>
+        <div class="field full">
+          <label for="beRef">근거 / 비고 일괄 입력</label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;">
+            <input id="beRef" name="ref" class="input" style="flex:1;min-width:180px;" placeholder="변경 안 함 (예: 2026년 성능점검 대상 확정)">
+            <select id="beRefMode" name="refMode" class="select" style="width:165px;">
+              <option value="append">기존 비고 뒤에 추가</option>
+              <option value="replace">기존 비고 덮어쓰기</option>
+            </select>
+          </div>
+        </div>
+        <div class="field full">
+          <label class="check-row">
+            <input type="checkbox" id="beAutoRegen" checked>
+            <span>건물·층·분류가 변경된 경우 장비 번호도 새 규칙에 맞게 자동 재생성 (도면 핀 자동 동기화)</span>
+          </label>
+        </div>
+      </div>
+
+      <div style="display:flex;justify-content:flex-end;gap:8px;">
+        <button type="button" class="btn btn-secondary btn-sm" id="btnCancelBulkEdit">취소</button>
+        <button type="submit" class="btn btn-primary btn-sm" id="btnSubmitBulkEdit">일괄 수정 적용</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- Bulk Merge / Deduplicate Equipment Modal -->
+<div id="bulkMergeModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="bulkMergeTitle">
+  <div class="modal-card" style="max-width:720px;">
+    <div class="modal-head">
+      <div>
+        <h2 class="modal-title" id="bulkMergeTitle">중복 · 유사 장비 하나로 통합</h2>
+        <div class="modal-sub">중복 등록된 장비나 1식·일괄 관리 대상 장비를 대표 1건으로 합치며, 이력·부속·사진·현황표·도면 핀을 보존합니다.</div>
+      </div>
+      <button type="button" class="modal-close" id="btnCloseBulkMerge" aria-label="닫기">&times;</button>
+    </div>
+
+    <div id="bulkMergeBody" style="display:flex;flex-direction:column;gap:12px;"></div>
   </div>
 </div>
 
