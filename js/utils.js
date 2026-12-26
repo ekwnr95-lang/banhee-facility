@@ -1,3 +1,5 @@
+import { renderPdfBytesToImage } from './pdf-renderer.js';
+
 export function formatDateObj(d) {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, '0');
@@ -150,22 +152,43 @@ export async function compressImageFile(file, maxDim = 960, quality = 0.76) {
   throw new Error(`지원하지 않는 이미지 형식 또는 용량 초과 (${file.type || file.name}, ${Math.round(file.size / 1024)}KB)`);
 }
 
-export async function readDocumentOrImageFile(file, maxImgDim = 1600, quality = 0.82) {
+export async function readDocumentOrImageFile(file, maxImgDim = 1800, quality = 0.85, pageNum = 1) {
   if (!file) throw new Error('파일이 선택되지 않았습니다.');
   const name = file.name || '';
   const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(name);
   if (isPdf) {
-    if (file.size > 18 * 1024 * 1024) {
-      throw new Error(`PDF 용량이 너무 큽니다 (${Math.round(file.size / 1024 / 1024)}MB). 18MB 이하 PDF를 사용해 주세요.`);
+    if (file.size > 25 * 1024 * 1024) {
+      throw new Error(`PDF 용량이 너무 큽니다 (${Math.round(file.size / 1024 / 1024)}MB). 25MB 이하 PDF를 사용해 주세요.`);
     }
-    const dataUrl = await readFileAsDataUrl(file);
+    const [dataUrl, rawBuf] = await Promise.all([
+      readFileAsDataUrl(file),
+      typeof file.arrayBuffer === 'function' ? file.arrayBuffer() : Promise.resolve(null)
+    ]);
     const b64 = dataUrl.slice(dataUrl.indexOf(',') + 1);
+    const pdfDataUrl = `data:application/pdf;base64,${b64}`;
+    let previewImageUrl = '';
+    let pageCount = 1;
+    if (rawBuf) {
+      try {
+        const rendered = await renderPdfBytesToImage(new Uint8Array(rawBuf), {
+          pageNum,
+          maxDim: Math.max(maxImgDim, 1900),
+          quality: Math.max(quality, 0.86)
+        });
+        previewImageUrl = rendered.previewImageUrl || '';
+        pageCount = rendered.pageCount || 1;
+      } catch (err) {
+        console.warn('PDF preview rasterization fallback:', err);
+      }
+    }
     return {
       isPdf: true,
       fileName: name,
       mimeType: 'application/pdf',
-      dataUrl: `data:application/pdf;base64,${b64}`,
-      previewImageUrl: ''
+      dataUrl: pdfDataUrl,
+      previewImageUrl,
+      pageCount,
+      pageNum: Math.max(1, Math.min(pageCount, Number(pageNum) || 1))
     };
   }
   const compressed = await compressImageFile(file, maxImgDim, quality);
@@ -174,7 +197,9 @@ export async function readDocumentOrImageFile(file, maxImgDim = 1600, quality = 
     fileName: name,
     mimeType: 'image/jpeg',
     dataUrl: compressed,
-    previewImageUrl: compressed
+    previewImageUrl: compressed,
+    pageCount: 1,
+    pageNum: 1
   };
 }
 

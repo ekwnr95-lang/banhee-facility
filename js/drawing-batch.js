@@ -3,6 +3,7 @@ import { dateISO, escapeHtml, readDocumentOrImageFile } from './utils.js';
 import { loadGeminiConfig, ensureBuildingInSite, DRAWING_ROLES } from './storage.js';
 import { analyzeDrawingWithGemini } from './gemini-ocr.js';
 import { buildInventorySpecFromValues, summarizeInventorySpec } from './spec-editor.js';
+import { renderPdfDataUrlToImage, isRenderableImageUrl } from './pdf-renderer.js';
 import {
   isCadFileName,
   parseCadFile,
@@ -392,12 +393,12 @@ export class DrawingBatchController {
     item.drawingNo = (res.drawingNo || item.drawingNo || '').trim();
     item.autoTitle = (res.drawingTitle || item.autoTitle || item.fileName.replace(/\.[^.]+$/, '')).trim();
     item.autoFloor = (res.floor || item.autoFloor || 'B1').trim();
-    item.autoCategory = item.drawingRole === 'base_plan' ? '건축 평면도' : validType;
+    item.autoCategory = validType;
     item.autoSystem = validDomain;
-    item.relevance = item.drawingRole === 'base_plan' ? 'high' : rel;
+    item.relevance = item.drawingRole === 'base_plan' ? (rel === 'skip' ? 'medium' : rel) : rel;
     item.includeMap = item.drawingRole === 'base_plan' || item.drawingRole === 'as_built' || (rel !== 'skip' && validType !== '표지·범례·기타' && validType !== '장비일람표');
 
-    const rawEquips = item.drawingRole === 'base_plan' ? [] : (res.equipments || []);
+    const rawEquips = res.equipments || [];
     const itemBuilding = (item.building || this.getFallbackBuildingName()).trim();
     item.building = itemBuilding;
     item.candidates = rawEquips.map((eq, i) => ({
@@ -419,7 +420,7 @@ export class DrawingBatchController {
 
     item.status = 'done';
     item.statusMsg = item.drawingRole === 'base_plan'
-      ? `${sourceLabel} · [기반 도면] 구역 ${(res.rooms || []).length}개 인식 (장비 추출 생략)`
+      ? `${sourceLabel} · [기반 도면(준공) · ${validType}] 구역 ${(res.rooms || []).length}개 · 장비 ${item.candidates.length}건`
       : `${sourceLabel} · [${validType}/${validDomain}] 장비 ${item.candidates.length}건`;
   }
 
@@ -456,9 +457,9 @@ export class DrawingBatchController {
         drawingNo: meta.drawingNo,
         autoTitle: meta.drawingTitle,
         autoFloor: meta.floor,
-        autoCategory: isBasePlan ? '건축 평면도' : meta.drawingType,
+        autoCategory: meta.drawingType,
         drawingRole: chosenRole,
-        autoSystem: isBasePlan ? '종합' : meta.systemDomain,
+        autoSystem: meta.systemDomain,
         relevance: isBasePlan ? 'high' : meta.relevance,
         includeMap: isBasePlan || chosenRole === 'as_built' || (meta.relevance !== 'skip' && meta.drawingType !== '장비일람표' && meta.drawingType !== '표지·범례·기타'),
         analysis: null,
@@ -484,27 +485,30 @@ export class DrawingBatchController {
           const refined = inferDrawingMetadata(file.name, cadHint, siteBuildings);
           item.drawingNo = refined.drawingNo || item.drawingNo;
           item.autoFloor = refined.floor;
+          item.autoCategory = refined.drawingType;
+          item.autoSystem = refined.systemDomain;
           if (this.getEffectiveUploadBuilding() === '__auto__' && refined.building) {
             item.building = refined.building;
           }
           if (this.uploadRole === 'auto') {
             item.drawingRole = refined.drawingRole || item.drawingRole;
-            item.autoCategory = item.drawingRole === 'base_plan' ? '건축 평면도' : refined.drawingType;
-            item.autoSystem = refined.systemDomain;
             item.relevance = item.drawingRole === 'base_plan' ? 'high' : refined.relevance;
             item.includeMap = item.drawingRole === 'base_plan' || item.drawingRole === 'as_built' || (refined.relevance !== 'skip' && refined.drawingType !== '장비일람표' && refined.drawingType !== '표지·범례·기타');
           }
 
           item.status = 'ready';
           item.statusMsg = item.drawingRole === 'base_plan'
-            ? `${parsed.dwgVersion} · 레이어 ${parsed.layers.length}개 · 기반 도면으로 바로 등록 가능`
+            ? `${parsed.dwgVersion} · 레이어 ${parsed.layers.length}개 · 기반 도면(준공) 준비 완료 (바로 등록 또는 AI·CAD 장비 추출 가능)`
             : `${parsed.dwgVersion} · 레이어 ${parsed.layers.length}개 · 문자 ${parsed.stats.totalTexts}건 (분석 대기)`;
         } else {
-          item.drawingFile = await readDocumentOrImageFile(file, 1600, 0.8);
+          item.drawingFile = await readDocumentOrImageFile(file, 2000, 0.88, 1);
+          const pgNote = (item.drawingFile.isPdf && item.drawingFile.pageCount > 1)
+            ? ` (${item.drawingFile.pageNum}/${item.drawingFile.pageCount}쪽)`
+            : '';
           item.status = 'ready';
           item.statusMsg = item.drawingRole === 'base_plan'
-            ? `${item.ext.toUpperCase()} 기반 도면 준비 완료 · 장비 추출 없이 바로 바탕 도면으로 등록 가능`
-            : `${item.ext.toUpperCase()} 준비 완료 · AI 분류·인식 대기`;
+            ? `${item.ext.toUpperCase()}${pgNote} 기반 도면(준공) 이미지 준비 완료 · 바로 등록하거나 AI로 장비도 추출할 수 있습니다`
+            : `${item.ext.toUpperCase()}${pgNote} 준비 완료 · AI 분류·인식 대기`;
         }
         added++;
       } catch (err) {
@@ -810,22 +814,27 @@ export class DrawingBatchController {
         });
       });
 
-      const baseImageUrl = (item.drawingFile && item.drawingFile.previewImageUrl) || '';
+      const rawPreviewUrl = (item.drawingFile && item.drawingFile.previewImageUrl) || '';
+      const baseImageUrl = isRenderableImageUrl(rawPreviewUrl) ? rawPreviewUrl : '';
       let cadBounds = (item.cadRenderCache && item.cadRenderCache.cadBounds) || null;
       let cadLayerImages = null;
+      let autoEnableAnnot = false;
       if (item.parsedCad) {
         try {
           const split = renderCadCategoryLayers(item.parsedCad, item.cadEnabledLayers, item.cadRenderOpts || {});
           cadBounds = split.cadBounds || cadBounds;
           cadLayerImages = split.layers;
+          if (split.counts && split.counts.arch === 0 && split.counts.equip === 0 && split.counts.annotation > 0) {
+            autoEnableAnnot = true;
+          }
         } catch (_) {}
       }
       const roleId = (item.drawingRole && DRAWING_ROLES[item.drawingRole]) ? item.drawingRole : 'mech_original';
       const defaultSummary = roleId === 'base_plan'
-        ? '기반 도면(건축 평면도)으로 등록됨 · 장비 핀과 현장 사진을 배치한 뒤 실측 현황 도면으로 전환하세요.'
+        ? '기반 도면(준공도면)으로 등록됨 · 장비 핀과 현장 사진을 반영한 뒤 실측 현황 도면으로 전환하세요.'
         : (roleId === 'as_built'
           ? '현장 기준 실측 현황 도면으로 등록됨 · 현장 사진 및 변경 이력을 이어서 관리하세요.'
-          : '설비 원도면 분석으로 생성됨 · 현장 실측 및 사진 대조 후 실측 현황 도면으로 전환하세요.');
+          : '참고·일람 도면 분석으로 생성됨 · 현장 실측 및 사진 대조 후 실측 현황 도면으로 전환하세요.');
       const drwBuilding = String(item.building || fallbackBuilding).trim() || fallbackBuilding;
       ensureBuildingInSite(db, drwBuilding);
       const newDrw = {
@@ -835,7 +844,7 @@ export class DrawingBatchController {
         drawingNo: item.drawingNo || '',
         title: item.autoTitle || item.fileName.replace(/\.[^.]+$/, ''),
         floor: item.autoFloor || 'B1',
-        drawingType: item.autoCategory || (roleId === 'base_plan' ? '건축 평면도' : '평면도'),
+        drawingType: item.autoCategory || '평면도',
         systemDomain: item.autoSystem || '종합',
         sourceFileName: item.fileName || '',
         baseImageUrl,
@@ -846,14 +855,14 @@ export class DrawingBatchController {
           bg: true,
           cadArch: true,
           cadEquip: true,
-          cadAnnot: false,
+          cadAnnot: autoEnableAnnot,
           rooms: true,
           pipes: true,
           pins: true,
           dims: true,
           grid: true
         },
-        viewMode: baseImageUrl ? (roleId === 'base_plan' && !rooms.length ? 'original' : (rooms.length ? 'hybrid' : 'original')) : 'reconstructed',
+        viewMode: baseImageUrl ? (rooms.length ? 'hybrid' : 'original') : 'reconstructed',
         summary: analysis.summary || defaultSummary,
         rooms,
         pipes,
@@ -906,10 +915,10 @@ export class DrawingBatchController {
       : 0;
 
     const uploadRoleOptions = [
-      { id: 'auto', label: '자동 판별', desc: '파일명·도면번호(A-101 등)로 건축 기반 도면과 기계설비 원도면을 자동 구분합니다.' },
-      { id: 'base_plan', label: '기반 도면 (건축 평면도)', desc: '장비 추출 없이 깔끔한 바탕 도면으로 바로 등록해 핀·사진을 얹어 현황 도면으로 만듭니다.' },
-      { id: 'mech_original', label: '설비 원도면 (장비 추출)', desc: '기존 기계설비 도면·장비일람표에서 AI/CAD로 장비 후보와 좌표를 추출해 검토 등록합니다.' },
-      { id: 'as_built', label: '실측 현황 도면 (최신)', desc: '이미 현행화된 최신 현황 도면으로 등록합니다. (배치 핀 기본 확인 완료 처리)' }
+      { id: 'auto', label: '자동 판별', desc: '파일명·도면번호로 기반 도면(각종 준공도면)과 참고·일람 도면을 자동 구분합니다.' },
+      { id: 'base_plan', label: '기반 도면 (각종 준공도면)', desc: '건축 평면도·준공 기계설비 도면 등 기준 준공도면으로 등록합니다. AI/CAD 장비 추출도 가능하며, 바로 도면만 올릴 수도 있습니다.' },
+      { id: 'mech_original', label: '참고·일람 도면 (일람표 등)', desc: '장비일람표·계통도·구도면에서 AI/CAD로 장비 제원과 좌표를 추출해 검토 등록합니다.' },
+      { id: 'as_built', label: '실측 현황 도면 (최신)', desc: '이미 현행화된 최신 실측 현황 도면으로 등록합니다. (배치 핀 기본 확인 완료 처리)' }
     ];
     const activeRoleMeta = uploadRoleOptions.find(o => o.id === this.uploadRole) || uploadRoleOptions[0];
     const readyBaseCount = this.queue.filter(q => q.drawingRole === 'base_plan' && q.drawingFile).length;
@@ -954,8 +963,8 @@ export class DrawingBatchController {
 
         <div class="batch-dropzone" id="batchDropZone">
           <div style="font-size:13.5px;color:var(--text-sub);line-height:1.6;">
-            <strong>건축 평면도(기반 도면)</strong>부터 <strong>장비일람표 · 기계실 평면도 · 계통도 · 최신 현황 도면</strong>까지 한꺼번에 올릴 수 있습니다.<br>
-            올린 뒤에도 목록에서 도면마다 <strong>기반 도면 / 설비 원도면 / 실측 현황 도면</strong> 구분을 자유롭게 바꿀 수 있습니다.
+            <strong>기반 도면(건축·기계설비 준공도면)</strong>부터 <strong>장비일람표 · 계통도 · 최신 실측 현황 도면</strong>까지 한꺼번에 올릴 수 있습니다.<br>
+            PDF·DWG·DXF·이미지 모두 고해상도 배경으로 자동 변환되며, 목록에서 도면마다 성격을 자유롭게 바꿀 수 있습니다.
           </div>
           <div class="sim-btns" style="justify-content:center;">
             <label class="btn btn-primary" style="cursor:pointer;">
@@ -1268,10 +1277,22 @@ export class DrawingBatchController {
       </div>
     ` : '';
 
+    const pdfPageBarHtml = (item.drawingFile && item.drawingFile.isPdf && item.drawingFile.pageCount > 1) ? `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;margin-bottom:8px;padding:7px 10px;background:#f8fafc;border:1px solid var(--border);border-radius:8px;font-size:12px;">
+        <span><strong>PDF 페이지:</strong> ${item.drawingFile.pageNum || 1} / ${item.drawingFile.pageCount}쪽</span>
+        <div style="display:flex;gap:5px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary btn-xs" id="btnPdfPrevPage" ${(item.drawingFile.pageNum || 1) <= 1 ? 'disabled' : ''}>◀ 이전</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnPdfNextPage" ${(item.drawingFile.pageNum || 1) >= item.drawingFile.pageCount ? 'disabled' : ''}>다음 ▶</button>
+          <button type="button" class="btn btn-soft btn-xs" id="btnPdfSplitAll">전 페이지 펼치기</button>
+        </div>
+      </div>
+    ` : '';
+
     return `
       <div style="font-weight:700;font-size:14px;margin-bottom:8px;">선택 도면 상세 · 분류 보정</div>
-      ${item.drawingFile && item.drawingFile.previewImageUrl
-        ? `<img src="${item.drawingFile.previewImageUrl}" class="detail-photo" style="max-height:240px;margin-bottom:10px;" alt="도면 미리보기">`
+      ${pdfPageBarHtml}
+      ${item.drawingFile && isRenderableImageUrl(item.drawingFile.previewImageUrl)
+        ? `<img src="${item.drawingFile.previewImageUrl}" class="detail-photo" style="max-height:240px;margin-bottom:10px;object-fit:contain;background:#fff;" alt="도면 미리보기">`
         : `<div class="scan-preview-fallback" style="margin-bottom:10px;"><strong>${escapeHtml(item.fileName)}</strong> (${item.ext.toUpperCase()} · ${item.sizeKb}KB)</div>`}
       ${item.analysis && item.analysis.summary
         ? `<div class="drive-status-box" style="margin-bottom:10px;font-size:12px;"><strong>AI 요약:</strong> ${escapeHtml(item.analysis.summary)}</div>`
@@ -1499,15 +1520,68 @@ export class DrawingBatchController {
       if (roleSel) {
         roleSel.addEventListener('change', () => {
           activeItem.drawingRole = roleSel.value;
-          if (roleSel.value === 'base_plan') {
-            activeItem.autoCategory = '건축 평면도';
+          if (roleSel.value === 'base_plan' || roleSel.value === 'as_built') {
             activeItem.includeMap = true;
-            activeItem.relevance = 'high';
-            activeItem.candidates = [];
-          } else if (roleSel.value === 'as_built') {
-            activeItem.includeMap = true;
-            activeItem.relevance = 'high';
+            if (activeItem.relevance === 'skip') activeItem.relevance = 'high';
           }
+          this.onRequestRender();
+        });
+      }
+
+      // Multi-page PDF switching & splitting
+      if (activeItem.drawingFile && activeItem.drawingFile.isPdf && activeItem.drawingFile.pageCount > 1) {
+        const switchPdfPage = async nextPage => {
+          try {
+            const rendered = await renderPdfDataUrlToImage(activeItem.drawingFile.dataUrl, { pageNum: nextPage, maxDim: 2000, quality: 0.88 });
+            activeItem.drawingFile.pageNum = rendered.pageNum;
+            activeItem.drawingFile.previewImageUrl = rendered.previewImageUrl;
+            this.onRequestRender();
+          } catch (err) {
+            this.showToast(`PDF ${nextPage}쪽 렌더링 실패: ${err && err.message ? err.message : err}`);
+          }
+        };
+        document.getElementById('btnPdfPrevPage')?.addEventListener('click', () => switchPdfPage((activeItem.drawingFile.pageNum || 1) - 1));
+        document.getElementById('btnPdfNextPage')?.addEventListener('click', () => switchPdfPage((activeItem.drawingFile.pageNum || 1) + 1));
+        document.getElementById('btnPdfSplitAll')?.addEventListener('click', async () => {
+          const total = Math.min(20, activeItem.drawingFile.pageCount);
+          this.showToast(`PDF ${total}개 페이지를 개별 도면으로 펼치는 중입니다...`);
+          const baseTitle = activeItem.autoTitle.replace(/\s*\(\d+쪽\)$/, '');
+          const curPage = activeItem.drawingFile.pageNum || 1;
+          activeItem.autoTitle = `${baseTitle} (${curPage}쪽)`;
+          const idxPos = this.queue.indexOf(activeItem);
+          const inserted = [];
+          for (let p = 1; p <= total; p++) {
+            if (p === curPage) continue;
+            try {
+              const rendered = await renderPdfDataUrlToImage(activeItem.drawingFile.dataUrl, { pageNum: p, maxDim: 1800, quality: 0.85 });
+              inserted.push({
+                ...activeItem,
+                uid: `dq_pdf_${Date.now()}_${p}_${Math.random().toString(36).slice(2, 5)}`,
+                autoTitle: `${baseTitle} (${p}쪽)`,
+                drawingFile: {
+                  ...activeItem.drawingFile,
+                  isPdf: false,
+                  mimeType: 'image/jpeg',
+                  dataUrl: rendered.previewImageUrl,
+                  pageNum: p,
+                  pageCount: 1,
+                  previewImageUrl: rendered.previewImageUrl
+                },
+                status: 'ready',
+                statusMsg: `PDF ${p}/${total}쪽 분할 완료`,
+                analysis: null,
+                candidates: []
+              });
+            } catch (_) {}
+          }
+          activeItem.drawingFile.pageCount = 1;
+          if (isRenderableImageUrl(activeItem.drawingFile.previewImageUrl)) {
+            activeItem.drawingFile.isPdf = false;
+            activeItem.drawingFile.mimeType = 'image/jpeg';
+            activeItem.drawingFile.dataUrl = activeItem.drawingFile.previewImageUrl;
+          }
+          this.queue.splice(idxPos + 1, 0, ...inserted);
+          this.showToast(`PDF 총 ${inserted.length + 1}개 페이지를 개별 도면으로 펼쳤습니다.`);
           this.onRequestRender();
         });
       }

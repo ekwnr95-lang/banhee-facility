@@ -1429,7 +1429,10 @@ export function inferDrawingMetadata(fileName = '', extraText = '', knownBuildin
     drawingType = '평면도';
     relevance = 'high';
   }
-  if (/(현황도|준공도|실측|as[-_ ]?built)/i.test(hay)) {
+  if (/(준공|기반\s*도면|바탕\s*도면)/i.test(hay)) {
+    drawingRole = 'base_plan';
+  }
+  if (/(현황도|실측|as[-_ ]?built)/i.test(hay)) {
     drawingRole = 'as_built';
   }
 

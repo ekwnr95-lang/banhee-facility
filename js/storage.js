@@ -164,23 +164,23 @@ export const DRAWING_ROLES = {
   base_plan: {
     id: 'base_plan',
     short: '기반 도면',
-    label: '기반 도면 (건축·바탕)',
+    label: '기반 도면 (각종 준공도면)',
     badgeClass: 'badge-role-base',
-    desc: '장비 핀·사진을 얹어 현행화할 바탕 건축 평면도·배경 도면'
+    desc: '건축 평면도·준공 기계설비 도면 등 현장 현행화의 기준이 되는 각종 준공도면'
   },
   mech_original: {
     id: 'mech_original',
-    short: '설비 원도면',
-    label: '설비 원도면 (검토용)',
+    short: '참고·일람 도면',
+    label: '참고·일람 도면 (일람표·구도면)',
     badgeClass: 'badge-role-orig',
-    desc: '장비 제원·위치 추출 및 현장 대조용 기존 기계설비 도면'
+    desc: '장비일람표·계통도·구도면 등 제원 추출 및 현장 대조 참고용 도면'
   },
   as_built: {
     id: 'as_built',
     short: '실측 현황도',
-    label: '실측 현황 도면',
+    label: '실측 현황 도면 (현행화)',
     badgeClass: 'badge-role-live',
-    desc: '현장 실측과 사진으로 최신화·확인 완료된 실무자 현황 도면'
+    desc: '기반 도면(준공도면)을 토대로 현장 실측·사진·변경을 반영해 최신화한 도면'
   }
 };
 
@@ -188,7 +188,7 @@ export function inferFallbackDrawingRole(raw) {
   if (!raw || typeof raw !== 'object') return 'as_built';
   if (raw.drawingRole && DRAWING_ROLES[raw.drawingRole]) return raw.drawingRole;
   const typeText = `${raw.drawingType || ''} ${raw.title || ''} ${raw.sourceFileName || ''}`;
-  if (/건축\s*평면|기반\s*도면|바탕\s*도면|\bA[-_ ]?\d{2,4}/i.test(typeText)) return 'base_plan';
+  if (/준공|건축\s*평면|기반\s*도면|바탕\s*도면|\bA[-_ ]?\d{2,4}/i.test(typeText)) return 'base_plan';
   const pins = Array.isArray(raw.pins) ? raw.pins : [];
   if (pins.length === 0 && raw.baseImageUrl) return 'base_plan';
   if (pins.length > 0 && pins.some(p => p.verified)) return 'as_built';

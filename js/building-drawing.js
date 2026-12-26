@@ -37,6 +37,7 @@ import {
   MANUAL_CHECKLIST_ITEMS
 } from './statutory-tips.js';
 import { DrawingBatchController } from './drawing-batch.js';
+import { renderPdfDataUrlToImage, isRenderableImageUrl, isPdfDataUrl } from './pdf-renderer.js';
 
 const PIPE_COLORS = {
   '급수': '#2563eb',
@@ -129,6 +130,7 @@ export class BuildingDrawingController {
     this.viewPanX = 0;
     this.viewPanY = 0;
     this.lightboxUrl = '';
+    this.healingPdfIds = new Set();
   }
 
   resetViewport() {
@@ -791,7 +793,7 @@ export class BuildingDrawingController {
                   }).join('')
                 : `<option value="">${this.mapBuildingFilter ? `[${escapeHtml(this.mapBuildingFilter)}] 등록된 도면 없음` : '등록된 도면 없음'}</option>`}
             </select>
-            <label class="btn btn-primary btn-sm" style="cursor:pointer;" title="[${escapeHtml(activeTargetBld)}] 기반 도면으로 바로 올립니다">
+            <label class="btn btn-primary btn-sm" style="cursor:pointer;" title="[${escapeHtml(activeTargetBld)}] 각종 준공도면(건축·기계설비 PDF·사진·DWG·DXF)을 기반 도면으로 바로 올립니다">
               <span>+ [${escapeHtml(activeTargetBld)}] 기반 도면 올리기</span>
               <input type="file" id="directBasePlanInput" accept="image/*,application/pdf,.dwg,.dxf" style="display:none;">
             </label>
@@ -812,8 +814,8 @@ export class BuildingDrawingController {
                   <button type="button" class="cad-dropdown-item" id="btnExportScr">AutoCAD 패치 스크립트 (.scr) 내보내기</button>
                   <button type="button" class="cad-dropdown-item" id="btnExportCadBundle">CAD 연동 패키지 (.json) 내보내기</button>
                   <label class="cad-dropdown-item" style="cursor:pointer;">
-                    <span>기반 도면 배경 교체 (사진 · DWG · DXF)</span>
-                    <input type="file" id="replaceBaseImgInput" accept="image/*,.dwg,.dxf" style="display:none;">
+                    <span>기반 도면 배경 교체 (PDF · 사진 · DWG · DXF)</span>
+                    <input type="file" id="replaceBaseImgInput" accept="image/*,application/pdf,.dwg,.dxf" style="display:none;">
                   </label>
                   <button type="button" class="cad-dropdown-item danger" id="btnDeleteDrawing">현재 도면 삭제</button>
                 </div>
@@ -860,6 +862,25 @@ export class BuildingDrawingController {
     const roleInfo = DRAWING_ROLES[drw.drawingRole] || DRAWING_ROLES.as_built;
     const layerVis = this.getLayerVis(drw);
     const hasSplitCad = Boolean(drw.cadLayerImages && (drw.cadLayerImages.arch || drw.cadLayerImages.equip || drw.cadLayerImages.annotation));
+    const hasValidBaseImg = isRenderableImageUrl(drw.baseImageUrl);
+
+    // 이전 버전에서 raw PDF DataURL이 저장된 기반 도면 자동 복구 (PDF.js 고해상도 이미지 변환)
+    if (isPdfDataUrl(drw.baseImageUrl) && !this.healingPdfIds.has(drw.id)) {
+      this.healingPdfIds.add(drw.id);
+      renderPdfDataUrlToImage(drw.baseImageUrl, { pageNum: 1, maxDim: 2000, quality: 0.88 })
+        .then(async rendered => {
+          if (rendered && isRenderableImageUrl(rendered.previewImageUrl)) {
+            drw.baseImageUrl = rendered.previewImageUrl;
+            drw.updatedAt = new Date().toISOString();
+            await this.persistDB();
+            this.showToast('PDF 기반 도면을 고해상도 이미지로 자동 복구했습니다.');
+            this.render();
+          }
+        })
+        .catch(() => {
+          this.showToast('저장된 PDF 기반 도면을 이미지로 변환하지 못했습니다. [기반 도면 배경 교체]로 다시 올려주세요.');
+        });
+    }
     const cadBoundsInfo = getEffectiveCadBounds(drw);
     const scaleBadgeText = cadBoundsInfo.origin === 'dwg' || cadBoundsInfo.origin === 'autocad'
       ? `CAD 실축척 (${Math.round((cadBoundsInfo.maxX - cadBoundsInfo.minX) / 1000)}m × ${Math.round((cadBoundsInfo.maxY - cadBoundsInfo.minY) / 1000)}m)`
@@ -901,10 +922,10 @@ export class BuildingDrawingController {
               <span class="badge ${roleInfo.badgeClass}">${escapeHtml(roleInfo.label)}</span>
               <span style="font-size:12.5px;color:var(--text-sub);">
                 ${drw.drawingRole === 'base_plan'
-                  ? '바탕 건축 평면도입니다. 장비 핀과 현장 사진을 배치한 뒤 실측 현황 도면으로 전환하세요.'
+                  ? '각종 준공도면(건축 평면도·준공 기계설비 도면) 기반 도면입니다. 현장 실측과 사진을 반영한 뒤 실측 현황 도면으로 전환하세요.'
                   : (drw.drawingRole === 'mech_original'
-                    ? '기존 기계설비 원도면입니다. 현장과 다른 위치를 수정하고 확인 완료 후 실측 현황 도면으로 전환하세요.'
-                    : '현장 기준으로 현행화·관리 중인 실측 현황 도면입니다.')}
+                    ? '장비일람표·참고 도면입니다. 현장과 다른 위치를 수정하고 확인 완료 후 실측 현황 도면으로 전환하세요.'
+                    : '기반 도면(준공도면)을 토대로 현행화·관리 중인 실측 현황 도면입니다.')}
               </span>
               ${drw.sourceFileName ? `<span class="badge badge-gray">원본: ${escapeHtml(drw.sourceFileName)}</span>` : ''}
             </div>
@@ -996,6 +1017,15 @@ export class BuildingDrawingController {
 
         <div class="asbuilt-grid">
           <div class="card map-canvas-card">
+            ${(!hasValidBaseImg && !hasSplitCad && !isPdfDataUrl(drw.baseImageUrl) && drw.viewMode !== 'reconstructed') ? `
+              <div class="drive-status-box warn no-print" style="margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                <span>이 도면에 표시할 배경 이미지가 없습니다. (이전에 PDF로 올려 이미지가 비어 있는 경우 아래 버튼으로 PDF·DWG·이미지를 다시 연결해 주세요)</span>
+                <label class="btn btn-primary btn-xs" style="cursor:pointer;">
+                  <span>기반 도면 파일 연결 (PDF·DWG·사진)</span>
+                  <input type="file" id="inlineAttachBgInput" accept="image/*,application/pdf,.dwg,.dxf" style="display:none;">
+                </label>
+              </div>
+            ` : ''}
             <div class="map-stage" id="asBuiltMapStage" data-tool="${this.mapTool}">
               ${this.renderMapSvg(drw)}
             </div>
@@ -1086,6 +1116,7 @@ export class BuildingDrawingController {
     `;
 
     let bgImage = '';
+    const hasValidBaseImg = isRenderableImageUrl(drw.baseImageUrl);
     if (showBgMode) {
       if (hasSplitCad) {
         const layers = drw.cadLayerImages;
@@ -1096,8 +1127,21 @@ export class BuildingDrawingController {
         const equipImg = (vis.cadEquip && layers.equip)
           ? `<image href="${layers.equip}" x="0" y="0" width="${SVG_W}" height="${SVG_H}" preserveAspectRatio="xMidYMid meet" opacity="${drw.viewMode === 'hybrid' ? '0.85' : '1'}"/>` : '';
         bgImage = `${archImg}${annotImg}${equipImg}`;
-      } else if (drw.baseImageUrl && vis.bg) {
+      }
+      if (!bgImage && hasValidBaseImg && vis.bg) {
         bgImage = `<image href="${drw.baseImageUrl}" x="0" y="0" width="${SVG_W}" height="${SVG_H}" preserveAspectRatio="xMidYMid meet" opacity="${bgOpacity}"/>`;
+      }
+      if (!bgImage) {
+        const noticeText = isPdfDataUrl(drw.baseImageUrl)
+          ? 'PDF 기반 도면을 고해상도 이미지로 변환 중입니다...'
+          : (hasSplitCad
+            ? '선택된 CAD 레이어가 모두 꺼져 있습니다. 상단 레이어 버튼을 켜 주세요.'
+            : '표시할 기반 도면 이미지가 없습니다. 상단 [기반 도면 파일 연결]로 PDF·DWG·사진을 올려주세요.');
+        bgImage = `
+          <rect x="80" y="250" width="840" height="140" rx="14" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.5" stroke-dasharray="6 4"/>
+          <text x="500" y="315" font-size="16" font-weight="700" fill="#475569" text-anchor="middle">${escapeHtml(noticeText)}</text>
+          <text x="500" y="344" font-size="12.5" fill="#64748b" text-anchor="middle">건축 평면도 · 준공 기계설비 도면 (PDF · DWG · DXF · 이미지) 모두 지원</text>
+        `;
       }
     }
 
@@ -1396,8 +1440,10 @@ export class BuildingDrawingController {
           let baseImageUrl = '';
           let cadBounds = null;
           let cadLayerImages = null;
+          let autoEnableAnnot = false;
+          let pdfPageNote = '';
           if (isCadFileName(file.name)) {
-            this.showToast(`"${file.name}" 건축 기반 도면(CAD)을 변환 중입니다...`);
+            this.showToast(`"${file.name}" 기반 도면(CAD)을 변환 중입니다...`);
             const parsed = await parseCadFile(file);
             const cleanLayers = new Set(parsed.layers.filter(l => l.category !== 'annotation' && !l.off && !l.frozen).map(l => l.rawName));
             const useLayers = cleanLayers.size ? cleanLayers : parsed.defaultEnabledLayers;
@@ -1408,10 +1454,22 @@ export class BuildingDrawingController {
               const split = renderCadCategoryLayers(parsed, useLayers, { smartFit: true, showTexts: true });
               cadLayerImages = split.layers;
               cadBounds = split.cadBounds || cadBounds;
+              if (split.counts && split.counts.arch === 0 && split.counts.equip === 0 && split.counts.annotation > 0) {
+                autoEnableAnnot = true;
+              }
             } catch (_) {}
           } else {
-            const doc = await readDocumentOrImageFile(file, 1600, 0.8);
-            baseImageUrl = doc.previewImageUrl || doc.dataUrl || '';
+            if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
+              this.showToast(`"${file.name}" PDF 기반 도면을 고해상도 이미지로 변환 중입니다...`);
+            }
+            const doc = await readDocumentOrImageFile(file, 2000, 0.88, 1);
+            baseImageUrl = isRenderableImageUrl(doc.previewImageUrl) ? doc.previewImageUrl : '';
+            if (!baseImageUrl) {
+              throw new Error('도면 이미지를 렌더링하지 못했습니다. 암호화된 PDF이거나 손상된 파일인지 확인해 주세요.');
+            }
+            if (doc.isPdf && doc.pageCount > 1) {
+              pdfPageNote = ` (PDF ${doc.pageCount}쪽 중 1쪽 반영 · 다른 페이지는 [도면 일괄 업로드]에서 선택/분할 가능)`;
+            }
           }
           const newDrw = {
             id: 'drw_base_' + Date.now(),
@@ -1420,16 +1478,16 @@ export class BuildingDrawingController {
             drawingNo: meta.drawingNo || '',
             title: meta.drawingTitle || file.name.replace(/\.[^.]+$/, ''),
             floor: meta.floor !== '전체' ? meta.floor : 'B1',
-            drawingType: '건축 평면도',
-            systemDomain: '종합',
+            drawingType: meta.drawingType || '평면도',
+            systemDomain: meta.systemDomain || '종합',
             sourceFileName: file.name,
             baseImageUrl,
             cadBounds,
             scaleMmPerSvgUnit: null,
             cadLayerImages,
-            layerVis: { bg: true, cadArch: true, cadEquip: true, cadAnnot: false, rooms: true, pipes: true, pins: true, dims: true, grid: true },
+            layerVis: { bg: true, cadArch: true, cadEquip: true, cadAnnot: autoEnableAnnot, rooms: true, pipes: true, pins: true, dims: true, grid: true },
             viewMode: 'original',
-            summary: `[${targetBld}] 바탕 건축 평면도(기반 도면)로 등록됨 · [+ 장비 핀]으로 설비를 배치하고 현장 사진을 연동해 현황 도면으로 업데이트하세요.`,
+            summary: `[${targetBld}] 기반 도면(준공도면)으로 등록됨 · [+ 장비 핀]으로 설비를 배치하고 현장 사진을 연동해 현황 도면으로 업데이트하세요.`,
             rooms: [],
             pipes: [],
             pins: [],
@@ -1441,7 +1499,7 @@ export class BuildingDrawingController {
           this.selectedPinId = null;
           this.resetViewport();
           await this.persistDB();
-          this.showToast(`[${targetBld}] 기반 도면 "${newDrw.title}"을 등록했습니다. 이제 장비 핀을 배치해 보세요.`);
+          this.showToast(`[${targetBld}] 기반 도면 "${newDrw.title}"을 등록했습니다.${pdfPageNote}`);
           this.render();
         } catch (err) {
           this.showToast(`기반 도면 등록 실패: ${err && err.message ? err.message : '파일을 읽지 못했습니다.'}`);
@@ -1592,41 +1650,56 @@ export class BuildingDrawingController {
       });
     }
 
-    const replaceInput = document.getElementById('replaceBaseImgInput');
-    if (replaceInput) {
-      replaceInput.addEventListener('change', async ev => {
-        const file = ev.target.files && ev.target.files[0];
-        if (!file) return;
-        ev.target.value = '';
-        try {
-          if (isCadFileName(file.name)) {
-            this.showToast(`"${file.name}" CAD 도면을 해독 중입니다...`);
-            const parsed = await parseCadFile(file);
-            const cleanLayers = new Set(parsed.layers.filter(l => l.category !== 'annotation' && !l.off && !l.frozen).map(l => l.rawName));
-            const useLayers = cleanLayers.size ? cleanLayers : parsed.defaultEnabledLayers;
-            const rendered = renderCadToCanvasData(parsed, useLayers, { smartFit: true, showTexts: true, monochromeWalls: false });
-            drw.baseImageUrl = rendered.dataUrl;
-            drw.cadBounds = rendered.cadBounds || null;
-            try {
-              const split = renderCadCategoryLayers(parsed, useLayers, { smartFit: true, showTexts: true });
-              drw.cadLayerImages = split.layers;
-              drw.cadBounds = split.cadBounds || drw.cadBounds;
-            } catch (_) {}
-            drw.sourceFileName = file.name;
-          } else {
-            drw.baseImageUrl = await compressImageFile(file, 1600, 0.8);
-            drw.cadLayerImages = null;
+    const handleReplaceBackground = async ev => {
+      const file = ev.target.files && ev.target.files[0];
+      if (!file) return;
+      ev.target.value = '';
+      try {
+        if (isCadFileName(file.name)) {
+          this.showToast(`"${file.name}" CAD 도면을 해독 중입니다...`);
+          const parsed = await parseCadFile(file);
+          const cleanLayers = new Set(parsed.layers.filter(l => l.category !== 'annotation' && !l.off && !l.frozen).map(l => l.rawName));
+          const useLayers = cleanLayers.size ? cleanLayers : parsed.defaultEnabledLayers;
+          const rendered = renderCadToCanvasData(parsed, useLayers, { smartFit: true, showTexts: true, monochromeWalls: false });
+          drw.baseImageUrl = rendered.dataUrl;
+          drw.cadBounds = rendered.cadBounds || null;
+          try {
+            const split = renderCadCategoryLayers(parsed, useLayers, { smartFit: true, showTexts: true });
+            drw.cadLayerImages = split.layers;
+            drw.cadBounds = split.cadBounds || drw.cadBounds;
+            if (split.counts && split.counts.arch === 0 && split.counts.equip === 0 && split.counts.annotation > 0) {
+              if (!drw.layerVis) drw.layerVis = this.getLayerVis(drw);
+              drw.layerVis.cadAnnot = true;
+            }
+          } catch (_) {}
+          drw.sourceFileName = file.name;
+        } else {
+          if (/\.pdf$/i.test(file.name) || file.type === 'application/pdf') {
+            this.showToast(`"${file.name}" PDF 도면을 고해상도 이미지로 변환 중입니다...`);
           }
-          if (drw.viewMode === 'reconstructed') drw.viewMode = 'hybrid';
-          drw.updatedAt = new Date().toISOString();
-          await this.persistDB();
-          this.showToast('기반 도면 배경과 CAD 레이어·축척을 갱신했습니다.');
-          this.render();
-        } catch (err) {
-          this.showToast(`도면 배경 변경 실패: ${err && err.message ? err.message : '파일을 읽지 못했습니다.'}`);
+          const doc = await readDocumentOrImageFile(file, 2000, 0.88, 1);
+          if (!isRenderableImageUrl(doc.previewImageUrl)) {
+            throw new Error('도면 이미지를 생성하지 못했습니다. 파일 형식을 확인해 주세요.');
+          }
+          drw.baseImageUrl = doc.previewImageUrl;
+          drw.cadLayerImages = null;
+          drw.sourceFileName = file.name;
         }
-      });
-    }
+        if (drw.viewMode === 'reconstructed') drw.viewMode = (drw.rooms && drw.rooms.length) ? 'hybrid' : 'original';
+        if (!drw.layerVis) drw.layerVis = this.getLayerVis(drw);
+        drw.layerVis.bg = true;
+        drw.updatedAt = new Date().toISOString();
+        await this.persistDB();
+        this.showToast('기반 도면 배경 이미지를 갱신했습니다.');
+        this.render();
+      } catch (err) {
+        this.showToast(`도면 배경 변경 실패: ${err && err.message ? err.message : '파일을 읽지 못했습니다.'}`);
+      }
+    };
+    const replaceInput = document.getElementById('replaceBaseImgInput');
+    if (replaceInput) replaceInput.addEventListener('change', handleReplaceBackground);
+    const inlineAttachInput = document.getElementById('inlineAttachBgInput');
+    if (inlineAttachInput) inlineAttachInput.addEventListener('change', handleReplaceBackground);
 
     const btnPrint = document.getElementById('btnPrintAsBuilt');
     if (btnPrint) {
