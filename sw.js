@@ -1,10 +1,11 @@
-const CACHE_NAME = 'facility-pwa-v1.2.0';
+const CACHE_NAME = 'facility-pwa-v1.3.0';
 const APP_SHELL = [
   './',
   './index.html',
-  './manifest.webmanifest?v=1.2.0',
-  './css/styles.css?v=1.2.0',
+  './manifest.webmanifest?v=1.3.0',
+  './css/styles.css?v=1.3.0',
   './js/constants.js',
+  './js/statutory-tips.js',
   './js/inventory-templates.js',
   './js/checklist-templates.js',
   './js/spec-editor.js',

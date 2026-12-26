@@ -24,6 +24,16 @@ import { FORM2_TEMPLATES } from './checklist-templates.js';
 import { FORM1_TEMPLATES } from './inventory-templates.js';
 import { BuildingDrawingController } from './building-drawing.js';
 import { mountDesignSpecEditor, ensureInventorySpec } from './spec-editor.js';
+import {
+  LAW_VERIFIED_META,
+  PRACTICAL_LAW_TIPS,
+  PERF_REVIEW_ITEMS,
+  MANUAL_CHECKLIST_ITEMS,
+  getEquipmentStatutoryTip,
+  runSiteComplianceAudit,
+  renderPerformanceSampleTableHtml,
+  computePerformanceSamplePlan
+} from './statutory-tips.js';
 
 // --- App State ---
 let rootDB = createDefaultDB(false);
@@ -50,6 +60,8 @@ let qrScanner = null;
 let driveSync = null;
 let buildingCtrl = null;
 let regSpecEditor = null;
+let currentTipIndex = 0;
+let activeLawTab = 'audit';
 
 // --- Toast ---
 let toastTimer = null;
@@ -303,6 +315,240 @@ function updateCodePreview() {
   if (regSpecEditor) {
     regSpecEditor.setMeta({ code, location: loc || `${b || '본관'} ${f || 'B1'}` });
   }
+  renderRegisterCategoryTip(c);
+}
+
+function renderRegisterCategoryTip(catCode) {
+  const box = document.getElementById('regCategoryTipBox');
+  if (!box) return;
+  const tip = getEquipmentStatutoryTip(catCode);
+  box.innerHTML = `
+    <div class="inline-law-tip-head">
+      <span class="badge badge-primary">실무 법령 TIP</span>
+      <strong>${escapeHtml(tip.title)}</strong>
+      <span class="inline-law-tip-basis">${escapeHtml(tip.basis)}</span>
+    </div>
+    <div class="inline-law-tip-body">${escapeHtml(tip.text)}</div>
+  `;
+}
+
+function renderDashboardLawTip() {
+  const bar = document.getElementById('dashboardLawTipBar');
+  if (!bar) return;
+  const tip = PRACTICAL_LAW_TIPS[currentTipIndex % PRACTICAL_LAW_TIPS.length];
+  const audit = runSiteComplianceAudit(db, computeSiteRollup);
+  const alerts = [];
+  if (audit.primaryBaseline && audit.primaryBaseline.base.daysLeft <= 45) {
+    alerts.push(`<span class="badge badge-warn">성능점검 기준일 D-${audit.primaryBaseline.base.daysLeft}</span>`);
+  }
+  const missingHalf = db.equipments.length - audit.checkedThisHalf;
+  if (db.equipments.length > 0 && missingHalf > 0) {
+    alerts.push(`<span class="badge badge-gray">이번 반기 미점검 ${missingHalf}대</span>`);
+  }
+  bar.innerHTML = `
+    <div class="law-tip-main">
+      <div class="law-tip-top">
+        <span class="badge badge-${tip.tone || 'primary'}">법령 TIP · ${escapeHtml(tip.tag)}</span>
+        <strong class="law-tip-title">${escapeHtml(tip.title)}</strong>
+        ${alerts.join('')}
+      </div>
+      <div class="law-tip-desc">${escapeHtml(tip.body)} <span class="law-tip-basis">(${escapeHtml(tip.basis)})</span></div>
+    </div>
+    <div class="law-tip-actions">
+      <button type="button" class="btn btn-secondary btn-xs" id="btnNextLawTip">다른 TIP (${(currentTipIndex % PRACTICAL_LAW_TIPS.length) + 1}/${PRACTICAL_LAW_TIPS.length})</button>
+      <button type="button" class="btn btn-soft btn-xs" id="btnOpenLawFromBar">우리 현장 법령 진단</button>
+    </div>
+  `;
+  document.getElementById('btnNextLawTip').addEventListener('click', () => {
+    currentTipIndex = (currentTipIndex + 1) % PRACTICAL_LAW_TIPS.length;
+    renderDashboardLawTip();
+  });
+  document.getElementById('btnOpenLawFromBar').addEventListener('click', () => openLawGuideModal('audit'));
+}
+
+function openLawGuideModal(tab = 'audit') {
+  activeLawTab = tab;
+  document.querySelectorAll('[data-law-tab]').forEach(b => b.classList.toggle('active', b.dataset.lawTab === activeLawTab));
+  renderLawGuideModalBody();
+  const modal = document.getElementById('lawGuideModal');
+  if (modal) modal.classList.add('open');
+}
+
+function closeLawGuideModal() {
+  const modal = document.getElementById('lawGuideModal');
+  if (modal) modal.classList.remove('open');
+}
+
+function renderLawGuideModalBody() {
+  const body = document.getElementById('lawGuideBody');
+  if (!body) return;
+
+  if (activeLawTab === 'audit') {
+    const audit = runSiteComplianceAudit(db, computeSiteRollup);
+    const manualChecks = (db.manualChecks && typeof db.manualChecks === 'object') ? db.manualChecks : {};
+    body.innerHTML = `
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>[${escapeHtml(db.name)}] 법령 준수 자가 진단</span>
+          <span class="badge ${audit.appointment.perfTone}">${escapeHtml(audit.appointment.perfStatus)}</span>
+        </h3>
+        <div style="display:flex;flex-direction:column;gap:8px;">
+          ${audit.checks.map(c => `
+            <div class="law-audit-row">
+              <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:3px;">
+                <span class="badge ${c.status === 'ok' ? 'badge-ok' : (c.status === 'warn' ? 'badge-warn' : 'badge-gray')}">${c.status === 'ok' ? '양호' : (c.status === 'warn' ? '확인필요' : '참고')}</span>
+                <strong style="font-size:13px;">${escapeHtml(c.label)}</strong>
+              </div>
+              <div style="font-size:12.5px;color:var(--text-sub);line-height:1.5;">${escapeHtml(c.detail)}</div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>유지관리지침서 6종 비치 체크 (고시 제6조)</span>
+          <span class="badge ${audit.manualDoneCount === MANUAL_CHECKLIST_ITEMS.length ? 'badge-ok' : 'badge-warn'}">${audit.manualDoneCount}/${MANUAL_CHECKLIST_ITEMS.length}</span>
+        </h3>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${MANUAL_CHECKLIST_ITEMS.map(item => `
+            <label class="check-row" style="padding:7px 10px;">
+              <input type="checkbox" data-modal-manual-chk="${escapeHtml(item.id)}" ${manualChecks[item.id] ? 'checked' : ''}>
+              <span style="font-size:12.5px;">${escapeHtml(item.label)}</span>
+            </label>
+          `).join('')}
+        </div>
+      </div>
+    `;
+    body.querySelectorAll('[data-modal-manual-chk]').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        if (!db.manualChecks || typeof db.manualChecks !== 'object') db.manualChecks = {};
+        db.manualChecks[chk.dataset.modalManualChk] = chk.checked;
+        await persistDB();
+        renderLawGuideModalBody();
+        if (activeView === 'building' && buildingCtrl) buildingCtrl.render();
+      });
+    });
+    return;
+  }
+
+  if (activeLawTab === 'sample') {
+    body.innerHTML = `
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>[별표 2] 우리 현장 성능점검 수량산출 자동계산</span>
+          <span class="badge badge-primary">기계설비 유지관리기준 제7조제2항</span>
+        </h3>
+        <p class="backup-group-desc">성능점검계획서 작성 및 성능점검업자 견적·보고서 검수 시 아래 법정 수량산출 기준과 대조하세요.</p>
+        ${renderPerformanceSampleTableHtml(db.equipments)}
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>[별표 3] 기계설비 성능점검 시 필수 검토사항</span>
+          <span class="badge badge-gray">고시 제11조제1항</span>
+        </h3>
+        <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));">
+          ${PERF_REVIEW_ITEMS.map(grp => `
+            <div class="law-audit-row">
+              <strong style="font-size:13px;display:block;margin-bottom:5px;">${escapeHtml(grp.group)}</strong>
+              <ul style="margin:0;padding-left:16px;font-size:12px;color:var(--text-sub);line-height:1.55;">
+                ${grp.items.map(x => `<li>${escapeHtml(x)}</li>`).join('')}
+              </ul>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  if (activeLawTab === 'rules') {
+    body.innerHTML = `
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>유지관리자 선임기준표 (시행규칙 [별표 1])</span>
+          <span class="badge badge-primary">창고시설 제외 · 연접대지 합산</span>
+        </h3>
+        <div style="overflow-x:auto;">
+          <table class="form-tbl">
+            <thead>
+              <tr><th>구분</th><th>일반 건축물 (창고 제외)</th><th>공동주택</th><th>선임 자격 · 인원</th></tr>
+            </thead>
+            <tbody>
+              <tr><td class="c">특급</td><td>연면적 6만㎡ 이상</td><td>3,000세대 이상</td><td><strong>특급 책임 1명 + 보조 1명</strong></td></tr>
+              <tr><td class="c">고급</td><td>3만㎡ 이상 ~ 6만㎡ 미만</td><td>2,000 ~ 3,000세대 미만</td><td><strong>고급 책임 1명 + 보조 1명</strong></td></tr>
+              <tr><td class="c">중급</td><td>1.5만㎡ 이상 ~ 3만㎡ 미만</td><td>1,000 ~ 2,000세대 미만</td><td><strong>중급 책임 1명</strong></td></tr>
+              <tr><td class="c">초급</td><td>1만㎡ 이상 ~ 1.5만㎡ 미만</td><td>500 ~ 1,000세대 미만<br>300 ~ 500세대 (중앙·지역난방)</td><td><strong>초급 책임 1명</strong></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="field-hint">※ 동일·연접 대지 동일 관리주체는 합산 연면적/세대수 적용(비고 2). 선임·해임·변경 시 <strong>30일 이내 지자체 신고</strong> 필수.</div>
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>유지관리교육 기준 (시행령 [별표 6] · 2026.6.1 시행)</span>
+          <span class="badge badge-ok">총 21시간 이상</span>
+        </h3>
+        <div style="overflow-x:auto;">
+          <table class="form-tbl">
+            <thead><tr><th>과정</th><th>대상자</th><th>이수 기한 · 특례</th></tr></thead>
+            <tbody>
+              <tr><td class="c"><strong>신규교육</strong></td><td>최초 선임 기계설비유지관리자</td><td>선임된 날부터 <strong>6개월 이내</strong></td></tr>
+              <tr><td class="c"><strong>보수교육</strong></td><td>신규교육 이수 후 선임 근무자</td><td>최근 교육 이수일부터 <strong>3년 기준 3개월 이내</strong></td></tr>
+              <tr><td class="c"><strong>등급조정교육</strong></td><td>등급 조정 신청 유지관리자 (2026 신설)</td><td>신청 시 이수 → <strong>해당 연도 보수교육 대체 인정</strong></td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="field-hint">※ 정당한 사유 없이 <strong>2회 이상 미이수</strong> 시 관리주체는 해당 유지관리자를 해임해야 합니다(영 제15조제1항).</div>
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>주요 과태료 · 벌칙 요약 (법 제28조·제30조 · 영 [별표 10])</span>
+          <span class="badge badge-danger">2026.12.17 개정 반영</span>
+        </h3>
+        <div style="overflow-x:auto;">
+          <table class="form-tbl">
+            <thead><tr><th>위반 내용</th><th>1차</th><th>2차</th><th>3차 이상</th></tr></thead>
+            <tbody>
+              <tr><td>관리기록·성능점검기록 미작성/거짓작성 · 10년 미보존 · 유지관리자 미선임</td><td class="c">300만</td><td class="c">400만</td><td class="c">500만</td></tr>
+              <tr><td>개선명령 이행결과 미보고·거짓보고 (2026.12.17 신설)</td><td class="c" colspan="3">500만원 이하 과태료 (개선명령 미이행 시 <strong>1년↓ 징역 / 1천만원↓ 벌금</strong>)</td></tr>
+              <tr><td>유지관리자 선임·해임·변경 신고 지연 (30일 초과)</td><td class="c" colspan="3">1개월 미만 30만 / 1~3개월 50만 / 3개월↑ 70만 / 거짓 100만</td></tr>
+              <tr><td>유지관리교육 미이수 / 미이수자 미해임 / 점검기록 미제출</td><td class="c">50만</td><td class="c">70만</td><td class="c">100만</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  // Tab 4: Practical TIPs + Official law.go.kr links
+  body.innerHTML = `
+    <div style="display:flex;flex-direction:column;gap:8px;">
+      ${PRACTICAL_LAW_TIPS.map(t => `
+        <div class="law-audit-row">
+          <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:4px;">
+            <span class="badge badge-${t.tone || 'primary'}">${escapeHtml(t.tag)}</span>
+            <strong style="font-size:13.5px;">${escapeHtml(t.title)}</strong>
+          </div>
+          <div style="font-size:12.5px;color:var(--text-sub);line-height:1.55;">${escapeHtml(t.body)}</div>
+          <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">근거: ${escapeHtml(t.basis)}</div>
+        </div>
+      `).join('')}
+    </div>
+    <div class="backup-group" style="margin-top:4px;">
+      <h3 class="backup-group-title">국가법령정보센터 공식 원문 바로가기 (${escapeHtml(LAW_VERIFIED_META.verifiedDate)} 검증)</h3>
+      <div class="backup-actions">
+        <a class="btn btn-secondary btn-xs" href="${LAW_VERIFIED_META.links.act}" target="_blank" rel="noopener">${escapeHtml(LAW_VERIFIED_META.act)}</a>
+        <a class="btn btn-secondary btn-xs" href="${LAW_VERIFIED_META.links.decree}" target="_blank" rel="noopener">${escapeHtml(LAW_VERIFIED_META.decree)}</a>
+        <a class="btn btn-secondary btn-xs" href="${LAW_VERIFIED_META.links.rule}" target="_blank" rel="noopener">${escapeHtml(LAW_VERIFIED_META.rule)}</a>
+        <a class="btn btn-soft btn-xs" href="${LAW_VERIFIED_META.links.standard}" target="_blank" rel="noopener">${escapeHtml(LAW_VERIFIED_META.standard)}</a>
+      </div>
+    </div>
+  `;
 }
 
 function buildCategoryOptionsHtml(selectedCode = '') {
@@ -590,6 +836,7 @@ function renderDashboard() {
   populateDynamicFilters();
   renderBuildingOverviewStrip();
   renderKPIs();
+  renderDashboardLawTip();
   const q = document.getElementById('searchInput').value.trim().toLowerCase();
   const fl = document.getElementById('filterFloor').value;
   const ct = document.getElementById('filterCat').value;
@@ -828,6 +1075,7 @@ function renderDetail() {
 
   const partOptions = (eq.parts || []).map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} 교체일 갱신 (+${p.cycleMonths}개월)</option>`).join('');
   const cycleMonths = CYCLE_MONTHS[eq.cycle] || 6;
+  const eqLawTip = getEquipmentStatutoryTip(eq.cat);
 
   container.innerHTML = `
     <div class="detail-hero">
@@ -846,6 +1094,16 @@ function renderDetail() {
         <button type="button" class="btn btn-secondary btn-sm" id="btnShowEquipQr">QR 라벨</button>
         <button type="button" class="btn btn-danger-soft btn-sm" id="btnDeleteEquip">장비 삭제</button>
       </div>
+    </div>
+
+    <div class="inline-law-tip detail-law-tip">
+      <div class="inline-law-tip-head">
+        <span class="badge badge-primary">법령 실무 TIP</span>
+        <strong>${escapeHtml(eqLawTip.title)}</strong>
+        <span class="inline-law-tip-basis">${escapeHtml(eqLawTip.basis)}</span>
+        <button type="button" class="btn btn-secondary btn-xs" id="btnDetailOpenLawModal" style="margin-left:auto;">별표 2 수량산출 · 법령 보기</button>
+      </div>
+      <div class="inline-law-tip-body">${escapeHtml(eqLawTip.text)}</div>
     </div>
 
     <div class="two-col">
@@ -1041,6 +1299,8 @@ function renderDetail() {
     switchView('report');
   });
   document.getElementById('btnShowEquipQr').addEventListener('click', () => openQrLabelModal(eq));
+  const detailLawBtn = document.getElementById('btnDetailOpenLawModal');
+  if (detailLawBtn) detailLawBtn.addEventListener('click', () => openLawGuideModal('sample'));
 
   // Detail Photo (Camera, Gallery & Fullscreen Lightbox)
   const detailImg = document.getElementById('detailPhotoImg');
@@ -1783,6 +2043,27 @@ function renderReport() {
   const invScopeSel = document.getElementById('repInventoryScope');
   const chkScopeSel = document.getElementById('repChecklistScope');
 
+  // Update collapsible [별표 2] performance sample calculator & [별표 3] review guide
+  const sampleBody = document.getElementById('reportSamplePlanBody');
+  const sampleBadge = document.getElementById('reportSampleBadge');
+  if (sampleBody) {
+    const plan = computePerformanceSamplePlan(reportDb.equipments);
+    if (sampleBadge) {
+      sampleBadge.textContent = plan.rows.length
+        ? `등록 ${plan.totalRegisteredQty}대 → 최소 ${plan.totalMinInspectCount}대/식 점검`
+        : '등록 장비 없음';
+    }
+    sampleBody.innerHTML = `
+      ${renderPerformanceSampleTableHtml(reportDb.equipments)}
+      <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+        <span style="font-size:12px;color:var(--text-sub);"><strong>기록 보존 TIP:</strong> 별지 제1·2호 유지관리 기록과 성능점검 기록은 <strong>10년 보존</strong> 의무(시행령 제14조제2항)가 있습니다.</span>
+        <button type="button" class="btn btn-soft btn-xs" id="btnOpenLawFromReport">전체 법령 가이드 · 과태료 기준 보기</button>
+      </div>
+    `;
+    const repLawBtn = document.getElementById('btnOpenLawFromReport');
+    if (repLawBtn) repLawBtn.addEventListener('click', () => openLawGuideModal('rules'));
+  }
+
   if (currentReport === 'inventory') {
     halfToggle.style.display = 'flex';
     invScopeSel.style.display = 'inline-block';
@@ -2507,12 +2788,34 @@ function bindEvents() {
     btn.addEventListener('click', () => switchSettingsTab(btn.dataset.settingsTab));
   });
 
+  // Statutory Law Guide & Practical TIP Modal
+  ['btnOpenLawGuide', 'btnOpenLawGuideMobile'].forEach(id => {
+    const btn = document.getElementById(id);
+    if (btn) btn.addEventListener('click', () => openLawGuideModal('audit'));
+  });
+  const btnCloseLaw = document.getElementById('btnCloseLawGuide');
+  const lawModal = document.getElementById('lawGuideModal');
+  if (btnCloseLaw) btnCloseLaw.addEventListener('click', closeLawGuideModal);
+  if (lawModal) {
+    lawModal.addEventListener('click', ev => {
+      if (ev.target.id === 'lawGuideModal') closeLawGuideModal();
+    });
+  }
+  document.querySelectorAll('[data-law-tab]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      activeLawTab = btn.dataset.lawTab;
+      document.querySelectorAll('[data-law-tab]').forEach(b => b.classList.toggle('active', b === btn));
+      renderLawGuideModalBody();
+    });
+  });
+
   document.addEventListener('keydown', ev => {
     if (ev.key !== 'Escape') return;
     if (document.getElementById('confirmModal').classList.contains('open')) closeConfirm(true);
     else if (document.getElementById('appLightboxModal') && document.getElementById('appLightboxModal').classList.contains('open')) closeAppLightbox();
     else if (document.getElementById('qrScannerModal').classList.contains('open')) closeQrScannerModal();
     else if (document.getElementById('qrLabelModal').classList.contains('open')) closeQrLabelModal();
+    else if (document.getElementById('lawGuideModal') && document.getElementById('lawGuideModal').classList.contains('open')) closeLawGuideModal();
     else if (document.getElementById('siteModal') && document.getElementById('siteModal').classList.contains('open')) document.getElementById('siteModal').classList.remove('open');
     else if (document.getElementById('settingsModal').classList.contains('open')) closeSettingsModal();
   });

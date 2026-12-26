@@ -570,6 +570,7 @@ export function normalizeSiteObj(raw, fallbackMeta) {
     managerGrade: String(s.managerGrade || bInfo.managerGrade || '중급').trim(),
     managerAppointedDate: String(s.managerAppointedDate || bInfo.managerAppointedDate || '').trim(),
     buildings,
+    manualChecks: (s.manualChecks && typeof s.manualChecks === 'object') ? { ...s.manualChecks } : {},
     facilityMeta: { ...meta },
     buildingInfo: bInfo,
     drawings,

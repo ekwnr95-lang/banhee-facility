@@ -29,6 +29,11 @@ import {
   buildCadSyncBundle,
   importCadSyncBundle
 } from './cad-export.js';
+import {
+  evaluateStatutoryAppointment,
+  computePerformanceBaseline,
+  MANUAL_CHECKLIST_ITEMS
+} from './statutory-tips.js';
 import { DrawingBatchController } from './drawing-batch.js';
 
 const PIPE_COLORS = {
@@ -52,43 +57,7 @@ const ZONE_COLORS = {
 };
 
 function evaluateStatutoryRequirement(bInfo) {
-  const area = parseFloat(String(bInfo.totalFloorArea || '').replace(/,/g, ''));
-  const hhMatch = /(\d+)/.exec(String(bInfo.households || '').replace(/,/g, ''));
-  const hh = hhMatch ? parseInt(hhMatch[1], 10) : 0;
-  const isApt = /공동주택|아파트|주상복합/i.test(`${bInfo.mainUse || ''} ${bInfo.subUse || ''}`);
-
-  let perfStatus = '연면적·세대수 입력 시 자동 판정';
-  let perfTone = 'badge-gray';
-  let managerGradeGuide = '연면적 또는 세대수를 입력하면 기계설비법 선임 기준 참고가 표시됩니다.';
-
-  if (!Number.isNaN(area) && area > 0) {
-    if (area >= 30000 || (isApt && hh >= 2000)) {
-      perfStatus = '유지관리·성능점검 대상';
-      perfTone = 'badge-primary';
-      managerGradeGuide = '책임유지관리자 [특급] + 보조유지관리자 1명 선임 기준 구간 (연면적 3만㎡ 이상 / 2,000세대 이상 참고)';
-    } else if (area >= 15000 || (isApt && hh >= 1000)) {
-      perfStatus = '유지관리·성능점검 대상';
-      perfTone = 'badge-primary';
-      managerGradeGuide = '책임유지관리자 [고급] 선임 기준 구간 (연면적 1.5만~3만㎡ / 1,000~2,000세대 참고)';
-    } else if (area >= 10000 || (isApt && hh >= 500)) {
-      perfStatus = '유지관리·성능점검 대상';
-      perfTone = 'badge-primary';
-      managerGradeGuide = '책임유지관리자 [중급] 선임 기준 구간 (연면적 1만~1.5만㎡ / 500~1,000세대 참고)';
-    } else if (isApt && hh >= 300) {
-      perfStatus = '중앙집중식·지역난방 시 대상';
-      perfTone = 'badge-warn';
-      managerGradeGuide = '300~500세대 중앙집중식/지역난방 공동주택: 책임유지관리자 [초급] 선임 및 성능점검 대상';
-    } else {
-      perfStatus = '법정 의무 규모 미만 (자체 관리)';
-      perfTone = 'badge-ok';
-      managerGradeGuide = '연면적 1만㎡ 미만 일반 건축물 (자체 유지관리 활용 가능 · 지자체·용도별 예외 별도 확인)';
-    }
-  } else if (isApt && hh >= 500) {
-    perfStatus = '유지관리·성능점검 대상';
-    perfTone = 'badge-primary';
-    managerGradeGuide = `${hh}세대 공동주택 기준 유지관리자 선임 및 성능점검 대상입니다.`;
-  }
-  return { perfStatus, perfTone, managerGradeGuide, area };
+  return evaluateStatutoryAppointment(bInfo);
 }
 
 export class BuildingDrawingController {
@@ -307,6 +276,14 @@ export class BuildingDrawingController {
       subUse: b.subUse
     });
     const bRule = evaluateStatutoryRequirement(b);
+    const bBaseline = computePerformanceBaseline(b.approvalDate);
+    const allBaselines = site.buildings
+      .map(it => ({ name: it.name, base: computePerformanceBaseline(it.approvalDate) }))
+      .filter(x => x.base)
+      .sort((a, c) => a.base.daysLeft - c.base.daysLeft);
+    const siteBaseline = allBaselines[0] || null;
+    const manualChecks = (site.manualChecks && typeof site.manualChecks === 'object') ? site.manualChecks : {};
+    const manualDone = MANUAL_CHECKLIST_ITEMS.filter(it => Boolean(manualChecks[it.id])).length;
 
     const ledgerFields = [
       ['name', '동(건물) 명칭'],
@@ -384,12 +361,30 @@ export class BuildingDrawingController {
               <span class="badge badge-primary">소속 건물 ${rollup.buildingCount}동</span>
               ${rollup.totalFloorAreaSum > 0 ? `<span class="badge badge-ok">합산 연면적 ${rollup.totalFloorAreaSum.toLocaleString()} ㎡</span>` : ''}
               <span class="badge ${rollupRule.perfTone}">${escapeHtml(rollupRule.perfStatus)}</span>
+              ${siteBaseline ? `<span class="badge ${siteBaseline.base.daysLeft <= 30 ? 'badge-warn' : 'badge-gray'}">성능점검 기준일 ${escapeHtml(siteBaseline.base.nextBaselineDate)} (D-${siteBaseline.base.daysLeft})</span>` : ''}
             </div>
             <div style="font-size:13px;color:var(--text-sub);line-height:1.5;">${escapeHtml(rollupRule.managerGradeGuide)}</div>
+            <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">근거: 기계설비법 시행령 제14조 · 시행규칙 [별표 1] (동일·연접 대지 동일 관리주체 합산 기준 · 비고 2)</div>
           </div>
           <button type="button" class="btn btn-secondary btn-sm" id="btnOpenSiteMgrFromTab">다른 관리현장 전환 · 추가</button>
         </div>
       </div>
+
+      <!-- 1.5 고시 제6조 유지관리지침서 6종 비치 자가체크 -->
+      <details class="card site-meta-details" style="margin-bottom:14px;">
+        <summary class="site-meta-summary">
+          <span>유지관리지침서 6종 구비 체크 <small style="font-weight:400;color:var(--text-muted);">(기계설비 유지관리기준 제6조 · 성능점검 시 필수 검토)</small></span>
+          <span class="badge ${manualDone === MANUAL_CHECKLIST_ITEMS.length ? 'badge-ok' : 'badge-warn'}">${manualDone} / ${MANUAL_CHECKLIST_ITEMS.length} 구비</span>
+        </summary>
+        <div style="display:flex;flex-direction:column;gap:7px;margin-top:12px;">
+          ${MANUAL_CHECKLIST_ITEMS.map(item => `
+            <label class="check-row" style="padding:7px 10px;">
+              <input type="checkbox" data-manual-chk="${escapeHtml(item.id)}" ${manualChecks[item.id] ? 'checked' : ''}>
+              <span style="font-size:12.5px;">${escapeHtml(item.label)}</span>
+            </label>
+          `).join('')}
+        </div>
+      </details>
 
       <!-- 2. 관리주체(단지) 공통 정보 (접이식으로 깔끔하게 정리) -->
       <details class="card site-meta-details" style="margin-bottom:14px;">
@@ -475,6 +470,7 @@ export class BuildingDrawingController {
             <span>[${escapeHtml(b.name)}] 동별 건축물 상세 현황</span>
             <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
               <span class="badge ${bRule.perfTone}">단독: ${escapeHtml(bRule.perfStatus)}</span>
+              ${bBaseline ? `<span class="badge ${bBaseline.daysLeft <= 30 ? 'badge-warn' : 'badge-gray'}">기준일 ${escapeHtml(bBaseline.monthDayLabel)} (D-${bBaseline.daysLeft})</span>` : ''}
               <button type="button" class="btn btn-soft btn-xs" id="btnJumpBldDashboard">이 동 장비 보기</button>
               ${site.buildings.length > 1 ? `<button type="button" class="btn btn-danger-soft btn-xs" id="btnDeleteSelectedBld">이 동 삭제</button>` : ''}
             </div>
@@ -591,6 +587,15 @@ export class BuildingDrawingController {
 
     const jumpBtn = document.getElementById('btnJumpBldDashboard');
     if (jumpBtn) jumpBtn.addEventListener('click', () => this.openBuildingDashboard(b.name));
+
+    pane.querySelectorAll('[data-manual-chk]').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        if (!site.manualChecks || typeof site.manualChecks !== 'object') site.manualChecks = {};
+        site.manualChecks[chk.dataset.manualChk] = chk.checked;
+        await this.persistDB();
+        this.render();
+      });
+    });
 
     const delBldBtn = document.getElementById('btnDeleteSelectedBld');
     if (delBldBtn) {

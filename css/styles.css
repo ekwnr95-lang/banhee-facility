@@ -1583,6 +1583,48 @@ details.guide-box li { margin-bottom: 4px; }
 }
 
 /* Print Styles (A4 Statutory Preview & QR Labels) */
+/* Statutory TIP Bars & Compliance Guide Modal */
+.law-tip-bar {
+  display: flex; align-items: flex-start; justify-content: space-between;
+  gap: 12px; flex-wrap: wrap;
+  background: linear-gradient(135deg, #f8fbff 0%, #eff6ff 100%);
+  border: 1px solid #bfdbfe; border-radius: var(--radius);
+  padding: 12px 14px; margin-bottom: 14px;
+}
+.law-tip-main { flex: 1; min-width: 240px; }
+.law-tip-top {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap; margin-bottom: 4px;
+}
+.law-tip-title { font-size: 13.5px; color: #0f172a; }
+.law-tip-desc { font-size: 12.5px; color: var(--text-sub); line-height: 1.5; }
+.law-tip-basis { font-size: 11.5px; color: var(--text-muted); }
+.law-tip-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; flex-shrink: 0; }
+
+.inline-law-tip {
+  margin-top: 8px; padding: 10px 12px; border-radius: 10px;
+  background: #f8fbff; border: 1px solid #bfdbfe;
+}
+.detail-law-tip { margin: 0 0 16px; }
+.inline-law-tip-head {
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  font-size: 12.5px; color: var(--text); margin-bottom: 4px;
+}
+.inline-law-tip-basis { font-size: 11px; color: var(--text-muted); }
+.inline-law-tip-body { font-size: 12px; color: var(--text-sub); line-height: 1.5; }
+
+.law-guide-body {
+  display: flex; flex-direction: column; gap: 12px;
+}
+.law-audit-row {
+  padding: 10px 12px; border-radius: 10px;
+  background: var(--surface-sub); border: 1px solid var(--border);
+}
+@media (max-width: 767px) {
+  .law-tip-bar { padding: 11px 12px; gap: 8px; }
+  .law-tip-actions { width: 100%; }
+  .law-tip-actions .btn { flex: 1; }
+}
+
 @page { size: A4 portrait; margin: 10mm; }
 @page landscape-page { size: A4 landscape; margin: 10mm; }
 
