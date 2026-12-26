@@ -662,7 +662,55 @@ details.guide-box li { margin-bottom: 4px; }
 .map-stage[data-tool="add_equip"],
 .map-stage[data-tool="add_memo"],
 .map-stage[data-tool="add_room"],
-.map-stage[data-tool="add_pipe"] { cursor: crosshair; }
+.map-stage[data-tool="add_pipe"],
+.map-stage[data-tool="measure"] { cursor: crosshair; }
+.map-stage[data-tool="pan"] { cursor: grab; }
+.map-stage[data-tool="pan"]:active { cursor: grabbing; }
+.map-zoom-controls {
+  display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+.map-zoom-readout {
+  min-width: 52px; font-variant-numeric: tabular-nums; font-weight: 700;
+}
+.map-layer-bar {
+  display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+  margin-bottom: 8px; padding: 6px 8px;
+  background: var(--surface-sub); border: 1px solid var(--border); border-radius: 9px;
+}
+.map-layer-bar-label {
+  font-size: 11.5px; font-weight: 700; color: var(--text-muted); margin-right: 2px;
+}
+.layer-chip {
+  border: 1px solid var(--border-strong); background: #fff; color: var(--text-muted);
+  border-radius: 999px; padding: 3px 10px; font-size: 11.5px; font-weight: 600;
+  transition: all 0.14s ease;
+}
+.layer-chip:hover { border-color: var(--primary); color: var(--primary); }
+.layer-chip.active {
+  background: var(--primary-soft); border-color: #93c5fd; color: var(--primary); font-weight: 700;
+}
+.cad-action-dropdown {
+  position: relative;
+}
+.cad-action-dropdown summary {
+  list-style: none; cursor: pointer; user-select: none;
+}
+.cad-action-dropdown summary::-webkit-details-marker { display: none; }
+.cad-dropdown-menu {
+  position: absolute; right: 0; top: calc(100% + 5px); z-index: 40;
+  min-width: 245px; background: var(--surface);
+  border: 1px solid var(--border-strong); border-radius: 11px;
+  box-shadow: 0 10px 28px rgba(15, 23, 42, 0.14);
+  padding: 6px; display: flex; flex-direction: column; gap: 3px;
+}
+.cad-dropdown-item {
+  width: 100%; border: 0; background: transparent; color: var(--text);
+  text-align: left; padding: 8px 10px; border-radius: 8px;
+  font-size: 12.5px; font-weight: 600; display: block;
+}
+.cad-dropdown-item:hover { background: var(--primary-soft); color: var(--primary); }
+.cad-dropdown-item.danger { color: var(--danger); }
+.cad-dropdown-item.danger:hover { background: var(--danger-soft); color: var(--danger); }
 .asbuilt-svg { display: block; width: 100%; height: auto; user-select: none; }
 .map-legend {
   display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center;
@@ -807,6 +855,8 @@ details.guide-box li { margin-bottom: 4px; }
   .sim-btns .btn { flex: 1 1 auto; }
   .ledger-review-row, .cand-grid { grid-template-columns: 1fr; }
   .photo-gallery-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .cad-dropdown-menu { right: auto; left: 0; max-width: calc(100vw - 36px); }
+  .map-tools-bar .btn { font-size: 12px; padding: 6px 9px; }
   .building-subtabs .seg-btn { font-size: 11.5px; padding: 8px 4px; }
   .bottom-btn { font-size: 10.5px; }
 

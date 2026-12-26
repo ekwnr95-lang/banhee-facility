@@ -1,11 +1,12 @@
 import { CAT_LABEL } from './constants.js';
 import {
   dateISO, diffDays, getUrgentPart, escapeHtml,
-  compressImageFile, readDocumentOrImageFile
+  compressImageFile, readDocumentOrImageFile, triggerDownload
 } from './utils.js';
 import {
   loadGeminiConfig,
   normalizeBuildingItem,
+  ensureBuildingInSite,
   computeSiteRollup,
   syncSiteDerivedMeta
 } from './storage.js';
@@ -13,8 +14,21 @@ import { analyzeBuildingLedgerWithGemini } from './gemini-ocr.js';
 import {
   isCadFileName,
   parseCadFile,
-  renderCadToCanvasData
+  renderCadToCanvasData,
+  renderCadCategoryLayers
 } from './cad-parser.js';
+import {
+  SVG_W,
+  SVG_H,
+  getEffectiveCadBounds,
+  measurePctDistanceMm,
+  formatDistanceLabel,
+  computeCalibratedScaleMmPerSvg,
+  exportDrawingToDxf,
+  exportAutoCadOverlayScript,
+  buildCadSyncBundle,
+  importCadSyncBundle
+} from './cad-export.js';
 import { DrawingBatchController } from './drawing-batch.js';
 
 const PIPE_COLORS = {
@@ -127,15 +141,71 @@ export class BuildingDrawingController {
 
     this.selectedDrawingId = null;
     this.selectedPinId = null;
-    this.mapTool = 'select'; // 'select' | 'add_equip' | 'add_memo' | 'add_room' | 'add_pipe'
+    this.mapTool = 'select'; // 'select' | 'pan' | 'measure' | 'add_equip' | 'add_memo' | 'add_room' | 'add_pipe'
     this.pipeStartPt = null;
+    this.measureStartPt = null;
+    this.calibratingMeasureId = null;
     this.draggingPin = null;
+    this.panningState = null;
+    this.pinchState = null;
+    this.viewZoom = 1;
+    this.viewPanX = 0;
+    this.viewPanY = 0;
     this.lightboxUrl = '';
+  }
+
+  resetViewport() {
+    this.viewZoom = 1;
+    this.viewPanX = 0;
+    this.viewPanY = 0;
+  }
+
+  getLayerVis(drw) {
+    const lv = (drw && drw.layerVis) || {};
+    return {
+      bg: lv.bg !== false,
+      cadArch: lv.cadArch !== false,
+      cadEquip: lv.cadEquip !== false,
+      cadAnnot: Boolean(lv.cadAnnot),
+      rooms: lv.rooms !== false,
+      pipes: lv.pipes !== false,
+      pins: lv.pins !== false,
+      dims: lv.dims !== false,
+      grid: lv.grid !== false
+    };
+  }
+
+  clampViewport() {
+    this.viewZoom = Math.max(0.6, Math.min(6, Math.round(this.viewZoom * 100) / 100));
+    const vw = SVG_W / this.viewZoom;
+    const vh = SVG_H / this.viewZoom;
+    const minX = -vw * 0.4;
+    const maxX = SVG_W - vw * 0.6;
+    const minY = -vh * 0.4;
+    const maxY = SVG_H - vh * 0.6;
+    this.viewPanX = Math.max(Math.min(minX, maxX), Math.min(Math.max(minX, maxX), this.viewPanX));
+    this.viewPanY = Math.max(Math.min(minY, maxY), Math.min(Math.max(minY, maxY), this.viewPanY));
+  }
+
+  getViewBoxString() {
+    this.clampViewport();
+    const vw = SVG_W / this.viewZoom;
+    const vh = SVG_H / this.viewZoom;
+    return `${this.viewPanX.toFixed(1)} ${this.viewPanY.toFixed(1)} ${vw.toFixed(1)} ${vh.toFixed(1)}`;
+  }
+
+  applyViewBoxLive(svg) {
+    if (!svg) return;
+    svg.setAttribute('viewBox', this.getViewBoxString());
+    const lbl = document.getElementById('mapZoomLabel');
+    if (lbl) lbl.textContent = `${Math.round(this.viewZoom * 100)}%`;
   }
 
   setSubTab(tab) {
     this.subTab = tab;
     this.pipeStartPt = null;
+    this.measureStartPt = null;
+    this.calibratingMeasureId = null;
     this.render();
   }
 
@@ -674,15 +744,27 @@ export class BuildingDrawingController {
             </select>
             <button type="button" class="btn btn-soft btn-sm" id="btnNewBlankDrawing">+ 새 빈 도면</button>
             <button type="button" class="btn btn-secondary btn-sm" id="btnGoExtractTab">AI 도면 분석</button>
+            <label class="btn btn-secondary btn-sm" style="cursor:pointer;" title="AutoCAD 2020 추출 패키지 또는 반희설비 CAD 연동 JSON 가져오기">
+              <span>AutoCAD 패키지 가져오기</span>
+              <input type="file" id="cadBundleImportInput" accept=".json,application/json" style="display:none;">
+            </label>
           </div>
           ${drw ? `
-            <div style="display:flex;gap:6px;flex-wrap:wrap;">
-              <label class="btn btn-secondary btn-sm" style="cursor:pointer;">
-                <span>기반 도면 변경 (사진·DWG)</span>
-                <input type="file" id="replaceBaseImgInput" accept="image/*,.dwg,.dxf" style="display:none;">
-              </label>
-              <button type="button" class="btn btn-primary btn-sm" id="btnPrintAsBuilt">도면 인쇄 / PDF</button>
-              <button type="button" class="btn btn-danger-soft btn-sm" id="btnDeleteDrawing">삭제</button>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
+              <button type="button" class="btn btn-ok-soft btn-sm" id="btnExportDxf" title="AutoCAD 2020에서 바로 열리는 레이어별 DXF 파일 저장">DXF 내보내기</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btnPrintAsBuilt">인쇄 / PDF</button>
+              <details class="cad-action-dropdown">
+                <summary class="btn btn-secondary btn-sm">AutoCAD 연동 · 더보기 ▾</summary>
+                <div class="cad-dropdown-menu">
+                  <button type="button" class="cad-dropdown-item" id="btnExportScr">AutoCAD 패치 스크립트 (.scr) 내보내기</button>
+                  <button type="button" class="cad-dropdown-item" id="btnExportCadBundle">CAD 연동 패키지 (.json) 내보내기</button>
+                  <label class="cad-dropdown-item" style="cursor:pointer;">
+                    <span>기반 도면 교체 (사진 · DWG · DXF)</span>
+                    <input type="file" id="replaceBaseImgInput" accept="image/*,.dwg,.dxf" style="display:none;">
+                  </label>
+                  <button type="button" class="cad-dropdown-item danger" id="btnDeleteDrawing">현재 도면 삭제</button>
+                </div>
+              </details>
             </div>
           ` : ''}
         </div>
@@ -693,7 +775,7 @@ export class BuildingDrawingController {
       pane.innerHTML = selectorHtml + `
         <div class="empty-state">
           아직 생성된 현황 도면이 없습니다.<br>
-          <strong>[+ 새 빈 도면]</strong>으로 직접 시작하거나, <strong>[2. 도면 AI 판독 · 장비 검토]</strong>에서 도면 파일을 올려 자동 재구성해 보세요.
+          <strong>[+ 새 빈 도면]</strong>으로 직접 시작하거나, <strong>[2. 도면 일괄 업로드 · AI 분류]</strong> 또는 <strong>[AutoCAD 패키지 가져오기]</strong>로 도면을 불러와 보세요.
         </div>
       `;
       this.bindMapTopBarOnly(pane);
@@ -718,9 +800,21 @@ export class BuildingDrawingController {
 
     const verifiedCount = (drw.pins || []).filter(p => p.verified).length;
     const totalPins = (drw.pins || []).length;
+    const layerVis = this.getLayerVis(drw);
+    const hasSplitCad = Boolean(drw.cadLayerImages && (drw.cadLayerImages.arch || drw.cadLayerImages.equip || drw.cadLayerImages.annotation));
+    const cadBoundsInfo = getEffectiveCadBounds(drw);
+    const scaleBadgeText = cadBoundsInfo.origin === 'dwg' || cadBoundsInfo.origin === 'autocad'
+      ? `CAD 실축척 (${Math.round((cadBoundsInfo.maxX - cadBoundsInfo.minX) / 1000)}m × ${Math.round((cadBoundsInfo.maxY - cadBoundsInfo.minY) / 1000)}m)`
+      : (cadBoundsInfo.origin === 'calibrated'
+        ? `보정 축척 (${((cadBoundsInfo.maxX - cadBoundsInfo.minX) / 1000).toFixed(1)}m 폭)`
+        : '기본 축척 (20m 폭 · 보정 가능)');
 
     const toolBarHint = {
-      select: '핀을 클릭해 사진·상세를 보거나, 드래그해서 실제 현장 위치로 이동하세요.',
+      select: '핀을 클릭해 사진·상세를 보거나 드래그해 이동하세요. 마우스 휠(또는 두 손가락)로 확대·축소할 수 있습니다.',
+      pan: '도면 화면을 드래그해 원하는 위치로 자유롭게 이동하세요. (마우스 휠 / 두 손가락 핀치 줌 지원)',
+      measure: this.measureStartPt
+        ? '끝점을 클릭(탭)하면 2점 거리가 측정·기록됩니다. 실제 치수를 알고 있다면 [축척 보정]으로 정확한 m 단위를 맞출 수 있습니다.'
+        : '도면 위 시작점과 끝점을 차례로 클릭(탭)해 배관·설비 간 거리를 측정하세요.',
       add_equip: '배치할 장비를 선택한 뒤 도면 위의 원하는 위치를 클릭(탭)하세요.',
       add_memo: '도면 위 원하는 위치를 클릭(탭)해 밸브·배관·주의사항 현장 메모 핀을 추가하세요.',
       add_room: '구역 이름을 입력하고 도면 위를 클릭(탭)해 깔끔한 공간(실) 구역을 추가하세요.',
@@ -729,13 +823,17 @@ export class BuildingDrawingController {
         : '계통(급수/냉수/온수/공조/배기)을 고른 뒤 시작점 → 끝점을 차례로 클릭하세요.'
     }[this.mapTool];
 
+    const calibTarget = this.calibratingMeasureId
+      ? (drw.measurements || []).find(m => m.id === this.calibratingMeasureId)
+      : ((drw.measurements || [])[0] || null);
+
     pane.innerHTML = `
       ${selectorHtml}
 
       <div class="asbuilt-print-area">
         <div class="asbuilt-print-header only-print">
-          <h2>${escapeHtml(db.buildingInfo.name || db.facilityMeta.facilityName)} · ${escapeHtml(drw.title)} [${escapeHtml(drw.floor)}]</h2>
-          <div>작성일: ${dateISO(0)} · 유지관리자: ${escapeHtml(db.buildingInfo.managerName || db.facilityMeta.inspector)} · 현장 실측 확인: ${verifiedCount}/${totalPins}</div>
+          <h2>${escapeHtml(db.name || db.facilityMeta.facilityName)} · ${escapeHtml(drw.title)} [${escapeHtml(drw.floor)}]</h2>
+          <div>작성일: ${dateISO(0)} · 유지관리자: ${escapeHtml(db.managerName || db.facilityMeta.inspector)} · 현장 실측 확인: ${verifiedCount}/${totalPins} · ${escapeHtml(scaleBadgeText)}</div>
         </div>
 
         <div class="card no-print" style="margin-bottom:14px;padding:12px 14px;">
@@ -743,20 +841,51 @@ export class BuildingDrawingController {
             <div class="seg-tabs">
               ${viewModes.map(m => `<button type="button" class="seg-btn ${drw.viewMode === m.id ? 'active' : ''}" data-map-view="${m.id}">${m.label}</button>`).join('')}
             </div>
-            <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
-              <span class="badge badge-ok">현장 실측 확인 ${verifiedCount}/${totalPins}</span>
-              <span class="badge badge-gray">구역 ${(drw.rooms || []).length} · 계통 ${(drw.pipes || []).length}</span>
+            <div class="map-zoom-controls">
+              <button type="button" class="btn btn-secondary btn-xs" id="btnZoomOut" title="축소">－</button>
+              <button type="button" class="btn btn-secondary btn-xs map-zoom-readout" id="btnZoomReset" title="100% 화면 맞춤"><span id="mapZoomLabel">${Math.round(this.viewZoom * 100)}%</span></button>
+              <button type="button" class="btn btn-secondary btn-xs" id="btnZoomIn" title="확대">＋</button>
+              <span class="badge ${cadBoundsInfo.calibrated ? 'badge-ok' : 'badge-gray'}">${escapeHtml(scaleBadgeText)}</span>
             </div>
           </div>
 
           <div class="map-tools-bar">
-            <button type="button" class="btn btn-sm ${this.mapTool === 'select' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="select">선택·드래그 이동</button>
-            <button type="button" class="btn btn-sm ${this.mapTool === 'add_equip' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_equip">+ 장비 핀 배치</button>
-            <button type="button" class="btn btn-sm ${this.mapTool === 'add_memo' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_memo">+ 현장 메모 핀</button>
-            <button type="button" class="btn btn-sm ${this.mapTool === 'add_room' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_room">+ 구역(실) 추가</button>
-            <button type="button" class="btn btn-sm ${this.mapTool === 'add_pipe' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_pipe">+ 배관·계통선</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'select' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="select">선택·핀 이동</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'pan' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="pan">화면 이동(팬)</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'measure' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="measure">거리 측정 (${(drw.measurements || []).length})</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'add_equip' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_equip">+ 장비 핀</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'add_memo' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_memo">+ 메모 핀</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'add_room' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_room">+ 구역(실)</button>
+            <button type="button" class="btn btn-sm ${this.mapTool === 'add_pipe' ? 'btn-primary' : 'btn-secondary'}" data-map-tool="add_pipe">+ 배관·계통</button>
           </div>
 
+          <div class="map-layer-bar">
+            <span class="map-layer-bar-label">레이어:</span>
+            ${hasSplitCad ? `
+              <button type="button" class="layer-chip ${layerVis.cadArch ? 'active' : ''}" data-layer-toggle="cadArch">건축·벽체</button>
+              <button type="button" class="layer-chip ${layerVis.cadEquip ? 'active' : ''}" data-layer-toggle="cadEquip">기계·설비</button>
+              <button type="button" class="layer-chip ${layerVis.cadAnnot ? 'active' : ''}" data-layer-toggle="cadAnnot">주석·치수</button>
+            ` : (drw.baseImageUrl ? `<button type="button" class="layer-chip ${layerVis.bg ? 'active' : ''}" data-layer-toggle="bg">기반 도면</button>` : '')}
+            <button type="button" class="layer-chip ${layerVis.rooms ? 'active' : ''}" data-layer-toggle="rooms">구역(실)</button>
+            <button type="button" class="layer-chip ${layerVis.pipes ? 'active' : ''}" data-layer-toggle="pipes">배관·계통</button>
+            <button type="button" class="layer-chip ${layerVis.pins ? 'active' : ''}" data-layer-toggle="pins">장비 핀</button>
+            <button type="button" class="layer-chip ${layerVis.dims ? 'active' : ''}" data-layer-toggle="dims">측정선</button>
+            <button type="button" class="layer-chip ${layerVis.grid ? 'active' : ''}" data-layer-toggle="grid">격자</button>
+          </div>
+
+          ${this.mapTool === 'measure' ? `
+            <div class="map-tool-options">
+              <input id="mapMeasureLabel" class="input" style="max-width:190px;" placeholder="측정 라벨 (예: 펌프 간격)">
+              ${calibTarget ? `
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <span style="font-size:12px;color:var(--text-sub);font-weight:600;">최근 측정선 실제 길이(m):</span>
+                  <input id="inpCalibRealMeters" class="input" type="number" step="0.01" min="0.05" style="width:96px;" placeholder="예: 6.5">
+                  <button type="button" class="btn btn-soft btn-xs" id="btnApplyScaleCalib" data-calib-id="${escapeHtml(calibTarget.id)}">축척 보정 적용</button>
+                </div>
+              ` : '<span class="field-hint">먼저 도면 위 두 점을 클릭해 기준선을 그으면 실제 길이(m)로 축척을 보정할 수 있습니다.</span>'}
+              ${(drw.measurements || []).length ? `<button type="button" class="btn btn-danger-soft btn-xs" id="btnClearMeasurements">측정선 모두 지우기</button>` : ''}
+            </div>
+          ` : ''}
           ${this.mapTool === 'add_equip' ? `
             <div class="map-tool-options">
               <label style="font-size:12px;font-weight:700;">배치할 장비:</label>
@@ -860,44 +989,59 @@ export class BuildingDrawingController {
 
   renderMapSvg(drw) {
     const db = this.getDB();
-    const showBg = drw.baseImageUrl && (drw.viewMode === 'hybrid' || drw.viewMode === 'original');
-    const bgOpacity = drw.viewMode === 'hybrid' ? '0.32' : '1';
+    const vis = this.getLayerVis(drw);
+    const cadBoundsInfo = getEffectiveCadBounds(drw);
+    const hasSplitCad = Boolean(drw.cadLayerImages && (drw.cadLayerImages.arch || drw.cadLayerImages.equip || drw.cadLayerImages.annotation));
+    const showBgMode = drw.viewMode === 'hybrid' || drw.viewMode === 'original';
+    const bgOpacity = drw.viewMode === 'hybrid' ? '0.42' : '1';
     const showReconstructed = drw.viewMode === 'reconstructed' || drw.viewMode === 'hybrid';
 
-    const gridBg = showReconstructed ? `
+    const gridBg = `
       <defs>
         <pattern id="asbuiltGrid" width="40" height="40" patternUnits="userSpaceOnUse">
           <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#e2e8f0" stroke-width="1"/>
         </pattern>
       </defs>
-      <rect width="1000" height="650" fill="#ffffff"/>
-      <rect width="1000" height="650" fill="url(#asbuiltGrid)"/>
-    ` : `<rect width="1000" height="650" fill="#f8fafc"/>`;
+      <rect width="${SVG_W}" height="${SVG_H}" fill="${showReconstructed ? '#ffffff' : '#f8fafc'}"/>
+      ${(showReconstructed && vis.grid) ? `<rect width="${SVG_W}" height="${SVG_H}" fill="url(#asbuiltGrid)"/>` : ''}
+    `;
 
-    const bgImage = showBg
-      ? `<image href="${drw.baseImageUrl}" x="0" y="0" width="1000" height="650" preserveAspectRatio="xMidYMid meet" opacity="${bgOpacity}"/>`
-      : '';
+    let bgImage = '';
+    if (showBgMode) {
+      if (hasSplitCad) {
+        const layers = drw.cadLayerImages;
+        const archImg = (vis.cadArch && layers.arch)
+          ? `<image href="${layers.arch}" x="0" y="0" width="${SVG_W}" height="${SVG_H}" preserveAspectRatio="xMidYMid meet" opacity="${bgOpacity}"/>` : '';
+        const annotImg = (vis.cadAnnot && layers.annotation)
+          ? `<image href="${layers.annotation}" x="0" y="0" width="${SVG_W}" height="${SVG_H}" preserveAspectRatio="xMidYMid meet" opacity="${bgOpacity}"/>` : '';
+        const equipImg = (vis.cadEquip && layers.equip)
+          ? `<image href="${layers.equip}" x="0" y="0" width="${SVG_W}" height="${SVG_H}" preserveAspectRatio="xMidYMid meet" opacity="${drw.viewMode === 'hybrid' ? '0.85' : '1'}"/>` : '';
+        bgImage = `${archImg}${annotImg}${equipImg}`;
+      } else if (drw.baseImageUrl && vis.bg) {
+        bgImage = `<image href="${drw.baseImageUrl}" x="0" y="0" width="${SVG_W}" height="${SVG_H}" preserveAspectRatio="xMidYMid meet" opacity="${bgOpacity}"/>`;
+      }
+    }
 
-    const roomsSvg = showReconstructed ? (drw.rooms || []).map(r => {
-      const rx = (r.x / 100) * 1000;
-      const ry = (r.y / 100) * 650;
-      const rw = (r.w / 100) * 1000;
-      const rh = (r.h / 100) * 650;
+    const roomsSvg = (showReconstructed && vis.rooms) ? (drw.rooms || []).map(r => {
+      const rx = (r.x / 100) * SVG_W;
+      const ry = (r.y / 100) * SVG_H;
+      const rw = (r.w / 100) * SVG_W;
+      const rh = (r.h / 100) * SVG_H;
       return `
         <g>
           <rect x="${rx}" y="${ry}" width="${rw}" height="${rh}" rx="12"
-            fill="${escapeHtml(r.color || '#eff6ff')}" fill-opacity="${drw.viewMode === 'hybrid' ? '0.52' : '0.88'}"
+            fill="${escapeHtml(r.color || '#eff6ff')}" fill-opacity="${drw.viewMode === 'hybrid' ? '0.46' : '0.86'}"
             stroke="#64748b" stroke-width="2" stroke-dasharray="6 4"/>
           <text x="${rx + 12}" y="${ry + 24}" font-size="15" font-weight="700" fill="#1e293b">${escapeHtml(r.name)}</text>
         </g>
       `;
     }).join('') : '';
 
-    const pipesSvg = showReconstructed ? (drw.pipes || []).map(p => {
-      const x1 = (p.x1 / 100) * 1000;
-      const y1 = (p.y1 / 100) * 650;
-      const x2 = (p.x2 / 100) * 1000;
-      const y2 = (p.y2 / 100) * 650;
+    const pipesSvg = (showReconstructed && vis.pipes) ? (drw.pipes || []).map(p => {
+      const x1 = (p.x1 / 100) * SVG_W;
+      const y1 = (p.y1 / 100) * SVG_H;
+      const x2 = (p.x2 / 100) * SVG_W;
+      const y2 = (p.y2 / 100) * SVG_H;
       const mx = (x1 + x2) / 2;
       const my = (y1 + y2) / 2;
       const col = PIPE_COLORS[p.system] || '#2563eb';
@@ -914,13 +1058,44 @@ export class BuildingDrawingController {
       `;
     }).join('') : '';
 
+    const dimsSvg = vis.dims ? (drw.measurements || []).map(m => {
+      const x1 = (m.x1 / 100) * SVG_W;
+      const y1 = (m.y1 / 100) * SVG_H;
+      const x2 = (m.x2 / 100) * SVG_W;
+      const y2 = (m.y2 / 100) * SVG_H;
+      const mx = (x1 + x2) / 2;
+      const my = (y1 + y2) / 2;
+      const distMm = measurePctDistanceMm(m.x1, m.y1, m.x2, m.y2, drw);
+      const distText = m.label ? `${m.label}: ${formatDistanceLabel(distMm, cadBoundsInfo.calibrated)}` : formatDistanceLabel(distMm, cadBoundsInfo.calibrated);
+      const boxW = Math.max(96, Math.min(220, distText.length * 7.2 + 16));
+      return `
+        <g class="map-measure-group">
+          <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}" stroke="#d97706" stroke-width="2.6" stroke-dasharray="7 4"/>
+          <circle cx="${x1}" cy="${y1}" r="5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5"/>
+          <circle cx="${x2}" cy="${y2}" r="5" fill="#f59e0b" stroke="#ffffff" stroke-width="1.5"/>
+          <rect x="${mx - boxW / 2}" y="${my - 22}" width="${boxW}" height="20" rx="6" fill="#fffbeb" stroke="#d97706" stroke-width="1.2"/>
+          <text x="${mx}" y="${my - 8}" font-size="11" font-weight="700" fill="#92400e" text-anchor="middle">${escapeHtml(distText)}</text>
+        </g>
+      `;
+    }).join('') : '';
+
     const pipePreview = this.pipeStartPt
-      ? `<circle cx="${(this.pipeStartPt.x / 100) * 1000}" cy="${(this.pipeStartPt.y / 100) * 650}" r="8" fill="#1d4ed8" stroke="#fff" stroke-width="2"/>`
+      ? `<circle cx="${(this.pipeStartPt.x / 100) * SVG_W}" cy="${(this.pipeStartPt.y / 100) * SVG_H}" r="8" fill="#1d4ed8" stroke="#fff" stroke-width="2"/>`
       : '';
 
-    const pinsSvg = (drw.pins || []).map((pin, idx) => {
-      const cx = (pin.x / 100) * 1000;
-      const cy = (pin.y / 100) * 650;
+    const measurePreview = this.measureStartPt
+      ? `
+        <g id="measureLivePreview">
+          <circle cx="${(this.measureStartPt.x / 100) * SVG_W}" cy="${(this.measureStartPt.y / 100) * SVG_H}" r="6" fill="#f59e0b" stroke="#fff" stroke-width="2"/>
+          <line id="measurePreviewLine" x1="${(this.measureStartPt.x / 100) * SVG_W}" y1="${(this.measureStartPt.y / 100) * SVG_H}" x2="${(this.measureStartPt.x / 100) * SVG_W}" y2="${(this.measureStartPt.y / 100) * SVG_H}" stroke="#d97706" stroke-width="2.5" stroke-dasharray="6 4"/>
+          <text id="measurePreviewText" x="${(this.measureStartPt.x / 100) * SVG_W}" y="${(this.measureStartPt.y / 100) * SVG_H - 12}" font-size="12" font-weight="700" fill="#92400e" text-anchor="middle"></text>
+        </g>
+      `
+      : '';
+
+    const pinsSvg = vis.pins ? (drw.pins || []).map((pin, idx) => {
+      const cx = (pin.x / 100) * SVG_W;
+      const cy = (pin.y / 100) * SVG_H;
       const color = this.getPinStatusColor(pin);
       const isSelected = pin.id === this.selectedPinId;
       const eq = pin.equipId ? db.equipments.find(e => e.id === pin.equipId) : null;
@@ -943,15 +1118,17 @@ export class BuildingDrawingController {
           <text x="${cx}" y="${cy + 34}" font-size="11" font-weight="700" fill="#111827" text-anchor="middle">${escapeHtml(shortLabel)}</text>
         </g>
       `;
-    }).join('');
+    }).join('') : '';
 
     return `
-      <svg id="asBuiltSvg" viewBox="0 0 1000 650" class="asbuilt-svg" xmlns="http://www.w3.org/2000/svg">
+      <svg id="asBuiltSvg" viewBox="${this.getViewBoxString()}" class="asbuilt-svg" xmlns="http://www.w3.org/2000/svg">
         ${gridBg}
         ${bgImage}
         ${roomsSvg}
         ${pipesSvg}
+        ${dimsSvg}
         ${pipePreview}
+        ${measurePreview}
         ${pinsSvg}
       </svg>
     `;
@@ -986,7 +1163,7 @@ export class BuildingDrawingController {
             `).join('') || '<div class="field-hint">등록된 구역이 없습니다. [+ 구역(실) 추가]로 그려보세요.</div>'}
           </div>
         </div>
-        <div>
+        <div style="margin-bottom:10px;">
           <strong style="font-size:12.5px;color:var(--text-sub);">배관·계통선 목록 (${(drw.pipes || []).length})</strong>
           <div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">
             ${(drw.pipes || []).map(p => `
@@ -995,6 +1172,24 @@ export class BuildingDrawingController {
                 <button type="button" class="btn btn-danger-soft btn-xs" data-del-pipe="${escapeHtml(p.id)}">삭제</button>
               </div>
             `).join('') || '<div class="field-hint">등록된 계통선이 없습니다.</div>'}
+          </div>
+        </div>
+        <div>
+          <strong style="font-size:12.5px;color:var(--text-sub);">2점 거리 측정 목록 (${(drw.measurements || []).length})</strong>
+          <div style="display:flex;flex-direction:column;gap:5px;margin-top:6px;">
+            ${(drw.measurements || []).map(m => {
+              const bInfo = getEffectiveCadBounds(drw);
+              const dLabel = formatDistanceLabel(measurePctDistanceMm(m.x1, m.y1, m.x2, m.y2, drw), bInfo.calibrated);
+              return `
+                <div class="mini-item-row">
+                  <span>📏 ${escapeHtml(m.label ? `${m.label} · ` : '')}<strong>${escapeHtml(dLabel)}</strong></span>
+                  <div style="display:flex;gap:4px;">
+                    <button type="button" class="btn btn-soft btn-xs" data-pick-calib="${escapeHtml(m.id)}">보정</button>
+                    <button type="button" class="btn btn-danger-soft btn-xs" data-del-measure="${escapeHtml(m.id)}">삭제</button>
+                  </div>
+                </div>
+              `;
+            }).join('') || '<div class="field-hint">상단 [거리 측정] 도구로 두 점을 클릭하면 길이가 기록됩니다.</div>'}
           </div>
         </div>
       `;
@@ -1083,6 +1278,32 @@ export class BuildingDrawingController {
   bindMapTopBarOnly(pane) {
     const goExtract = document.getElementById('btnGoExtractTab');
     if (goExtract) goExtract.addEventListener('click', () => this.setSubTab('extract'));
+
+    const bundleImport = document.getElementById('cadBundleImportInput');
+    if (bundleImport) {
+      bundleImport.addEventListener('change', async ev => {
+        const file = ev.target.files && ev.target.files[0];
+        if (!file) return;
+        ev.target.value = '';
+        try {
+          const text = await file.text();
+          const parsed = JSON.parse(text);
+          const db = this.getDB();
+          const res = importCadSyncBundle(parsed, db, this.generateNextCode);
+          (db.equipments || []).forEach(e => ensureBuildingInSite(db, e.building));
+          this.selectedDrawingId = res.drawing.id;
+          this.selectedPinId = (res.drawing.pins && res.drawing.pins[0]) ? res.drawing.pins[0].id : null;
+          this.resetViewport();
+          await this.persistDB();
+          this.syncFacilityMetaFromBuilding();
+          this.showToast(res.summary);
+          this.render();
+        } catch (err) {
+          this.showToast(`AutoCAD 패키지 가져오기 실패: ${err && err.message ? err.message : '파일 형식을 확인해 주세요.'}`);
+        }
+      });
+    }
+
     const newBlank = document.getElementById('btnNewBlankDrawing');
     if (newBlank) {
       newBlank.addEventListener('click', async () => {
@@ -1100,11 +1321,13 @@ export class BuildingDrawingController {
           rooms: [{ id: 'rm_' + Date.now(), name: 'B1 기계실', x: 6, y: 10, w: 88, h: 78, color: '#eff6ff' }],
           pipes: [],
           pins: [],
+          measurements: [],
           updatedAt: new Date().toISOString()
         };
         db.drawings.unshift(newDrw);
         this.selectedDrawingId = newDrw.id;
         this.selectedPinId = null;
+        this.resetViewport();
         await this.persistDB();
         this.showToast('새 빈 현황 도면을 만들었습니다.');
         this.render();
@@ -1121,7 +1344,52 @@ export class BuildingDrawingController {
         this.selectedDrawingId = drwSel.value;
         this.selectedPinId = null;
         this.pipeStartPt = null;
+        this.measureStartPt = null;
+        this.calibratingMeasureId = null;
+        this.resetViewport();
         this.render();
+      });
+    }
+
+    // DXF / AutoCAD Script / CAD Sync Bundle Exporters
+    const safeFileBase = (drw.title || '현황도면').replace(/[\\/:*?"<>|]+/g, '_').slice(0, 36);
+    const btnExportDxf = document.getElementById('btnExportDxf');
+    if (btnExportDxf) {
+      btnExportDxf.addEventListener('click', () => {
+        try {
+          const dxfText = exportDrawingToDxf(drw, this.getDB());
+          triggerDownload(
+            new Blob([dxfText], { type: 'application/dxf;charset=utf-8' }),
+            `반희_${safeFileBase}_${dateISO(0)}.dxf`
+          );
+          this.showToast('AutoCAD 호환 DXF 파일을 내보냈습니다. (AutoCAD 2020에서 바로 열 수 있습니다)');
+        } catch (err) {
+          this.showToast(`DXF 내보내기 오류: ${err && err.message ? err.message : err}`);
+        }
+      });
+    }
+
+    const btnExportScr = document.getElementById('btnExportScr');
+    if (btnExportScr) {
+      btnExportScr.addEventListener('click', () => {
+        const scrText = exportAutoCadOverlayScript(drw, this.getDB());
+        triggerDownload(
+          new Blob([scrText], { type: 'text/plain;charset=utf-8' }),
+          `반희_${safeFileBase}_AutoCAD패치.scr`
+        );
+        this.showToast('AutoCAD 패치 스크립트(.scr)를 저장했습니다. AutoCAD에서 SCRIPT 명령으로 적용하세요.');
+      });
+    }
+
+    const btnExportBundle = document.getElementById('btnExportCadBundle');
+    if (btnExportBundle) {
+      btnExportBundle.addEventListener('click', () => {
+        const bundle = buildCadSyncBundle(drw, this.getDB());
+        triggerDownload(
+          new Blob([JSON.stringify(bundle, null, 2)], { type: 'application/json;charset=utf-8' }),
+          `banhee_cad_bundle_${safeFileBase}_${dateISO(0)}.json`
+        );
+        this.showToast('AutoCAD 연동 패키지(.json)를 내보냈습니다.');
       });
     }
 
@@ -1139,14 +1407,21 @@ export class BuildingDrawingController {
             const useLayers = cleanLayers.size ? cleanLayers : parsed.defaultEnabledLayers;
             const rendered = renderCadToCanvasData(parsed, useLayers, { smartFit: true, showTexts: true, monochromeWalls: false });
             drw.baseImageUrl = rendered.dataUrl;
+            drw.cadBounds = rendered.cadBounds || null;
+            try {
+              const split = renderCadCategoryLayers(parsed, useLayers, { smartFit: true, showTexts: true });
+              drw.cadLayerImages = split.layers;
+              drw.cadBounds = split.cadBounds || drw.cadBounds;
+            } catch (_) {}
             drw.sourceFileName = file.name;
           } else {
             drw.baseImageUrl = await compressImageFile(file, 1600, 0.8);
+            drw.cadLayerImages = null;
           }
           if (drw.viewMode === 'reconstructed') drw.viewMode = 'hybrid';
           drw.updatedAt = new Date().toISOString();
           await this.persistDB();
-          this.showToast('기반 도면 배경을 교체했습니다.');
+          this.showToast('기반 도면 배경과 CAD 레이어·축척을 갱신했습니다.');
           this.render();
         } catch (err) {
           this.showToast(`도면 배경 변경 실패: ${err && err.message ? err.message : '파일을 읽지 못했습니다.'}`);
@@ -1157,9 +1432,18 @@ export class BuildingDrawingController {
     const btnPrint = document.getElementById('btnPrintAsBuilt');
     if (btnPrint) {
       btnPrint.addEventListener('click', () => {
+        const prevZoom = this.viewZoom, prevX = this.viewPanX, prevY = this.viewPanY;
+        this.resetViewport();
+        const svgEl = document.getElementById('asBuiltSvg');
+        if (svgEl) this.applyViewBoxLive(svgEl);
         document.body.classList.add('print-asbuilt');
         window.print();
-        setTimeout(() => document.body.classList.remove('print-asbuilt'), 500);
+        setTimeout(() => {
+          document.body.classList.remove('print-asbuilt');
+          this.viewZoom = prevZoom; this.viewPanX = prevX; this.viewPanY = prevY;
+          const s2 = document.getElementById('asBuiltSvg');
+          if (s2) this.applyViewBoxLive(s2);
+        }, 500);
       });
     }
 
@@ -1175,6 +1459,7 @@ export class BuildingDrawingController {
             db.drawings = db.drawings.filter(d => d.id !== drw.id);
             this.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
             this.selectedPinId = null;
+            this.resetViewport();
             await this.persistDB();
             this.showToast('도면을 삭제했습니다.');
             this.render();
@@ -1195,27 +1480,223 @@ export class BuildingDrawingController {
       btn.addEventListener('click', () => {
         this.mapTool = btn.dataset.mapTool;
         this.pipeStartPt = null;
+        this.measureStartPt = null;
         this.render();
       });
     });
 
-    // SVG Interactions (Click to Add, Pointer Drag to Move Pins)
+    // Real-time Layer Toggles
+    pane.querySelectorAll('[data-layer-toggle]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        const key = btn.dataset.layerToggle;
+        const vis = this.getLayerVis(drw);
+        vis[key] = !vis[key];
+        drw.layerVis = vis;
+        await this.persistDB();
+        this.render();
+      });
+    });
+
+    // Scale Calibration & Clear Measurements
+    const btnApplyCalib = document.getElementById('btnApplyScaleCalib');
+    if (btnApplyCalib) {
+      btnApplyCalib.addEventListener('click', async () => {
+        const mId = btnApplyCalib.dataset.calibId;
+        const m = (drw.measurements || []).find(x => x.id === mId);
+        const meters = parseFloat(document.getElementById('inpCalibRealMeters').value);
+        if (!m || !Number.isFinite(meters) || meters <= 0) {
+          this.showToast('실제 길이(m)를 0보다 큰 숫자로 입력해 주세요.');
+          return;
+        }
+        const mmPerSvg = computeCalibratedScaleMmPerSvg(m.x1, m.y1, m.x2, m.y2, meters);
+        if (!mmPerSvg) {
+          this.showToast('측정선 길이가 너무 짧아 보정할 수 없습니다.');
+          return;
+        }
+        drw.scaleMmPerSvgUnit = mmPerSvg;
+        drw.cadBounds = null;
+        drw.updatedAt = new Date().toISOString();
+        await this.persistDB();
+        this.showToast(`도면 축척을 보정했습니다! (기준선 = ${meters}m, 폭 ${(SVG_W * mmPerSvg / 1000).toFixed(1)}m)`);
+        this.render();
+      });
+    }
+
+    const btnClearMeasures = document.getElementById('btnClearMeasurements');
+    if (btnClearMeasures) {
+      btnClearMeasures.addEventListener('click', async () => {
+        drw.measurements = [];
+        this.measureStartPt = null;
+        this.calibratingMeasureId = null;
+        await this.persistDB();
+        this.showToast('모든 거리 측정선을 지웠습니다.');
+        this.render();
+      });
+    }
+
+    // Zoom Buttons
     const svg = document.getElementById('asBuiltSvg');
+    const zoomAtCenter = factor => {
+      if (!svg) return;
+      const oldVw = SVG_W / this.viewZoom;
+      const oldVh = SVG_H / this.viewZoom;
+      const cx = this.viewPanX + oldVw / 2;
+      const cy = this.viewPanY + oldVh / 2;
+      this.viewZoom = Math.max(0.6, Math.min(6, this.viewZoom * factor));
+      const newVw = SVG_W / this.viewZoom;
+      const newVh = SVG_H / this.viewZoom;
+      this.viewPanX = cx - newVw / 2;
+      this.viewPanY = cy - newVh / 2;
+      this.applyViewBoxLive(svg);
+    };
+    const btnZoomIn = document.getElementById('btnZoomIn');
+    const btnZoomOut = document.getElementById('btnZoomOut');
+    const btnZoomReset = document.getElementById('btnZoomReset');
+    if (btnZoomIn) btnZoomIn.addEventListener('click', () => zoomAtCenter(1.25));
+    if (btnZoomOut) btnZoomOut.addEventListener('click', () => zoomAtCenter(0.8));
+    if (btnZoomReset) btnZoomReset.addEventListener('click', () => { this.resetViewport(); this.applyViewBoxLive(svg); });
+
+    // SVG Interactions (Zoom, Pan, Pinch, Measure, Click to Add, Pointer Drag to Move Pins)
     if (svg) {
-      const getPctCoords = ev => {
+      const clientToSvgUnits = (clientX, clientY) => {
+        const ctm = svg.getScreenCTM && svg.getScreenCTM();
+        if (ctm && svg.createSVGPoint) {
+          const pt = svg.createSVGPoint();
+          pt.x = clientX;
+          pt.y = clientY;
+          const res = pt.matrixTransform(ctm.inverse());
+          return { x: res.x, y: res.y };
+        }
         const rect = svg.getBoundingClientRect();
-        const x = ((ev.clientX - rect.left) / rect.width) * 100;
-        const y = ((ev.clientY - rect.top) / rect.height) * 100;
+        const vw = SVG_W / this.viewZoom;
+        const vh = SVG_H / this.viewZoom;
         return {
-          x: Math.max(2, Math.min(98, Math.round(x * 10) / 10)),
-          y: Math.max(3, Math.min(97, Math.round(y * 10) / 10))
+          x: this.viewPanX + ((clientX - rect.left) / Math.max(1, rect.width)) * vw,
+          y: this.viewPanY + ((clientY - rect.top) / Math.max(1, rect.height)) * vh
         };
       };
+
+      const getPctCoords = ev => {
+        const u = clientToSvgUnits(ev.clientX, ev.clientY);
+        return {
+          x: Math.max(1, Math.min(99, Math.round((u.x / SVG_W) * 1000) / 10)),
+          y: Math.max(1, Math.min(99, Math.round((u.y / SVG_H) * 1000) / 10))
+        };
+      };
+
+      // Mouse Wheel Zoom (cursor-centered)
+      svg.addEventListener('wheel', ev => {
+        ev.preventDefault();
+        const cursor = clientToSvgUnits(ev.clientX, ev.clientY);
+        const factor = ev.deltaY < 0 ? 1.15 : (1 / 1.15);
+        const prevZoom = this.viewZoom;
+        this.viewZoom = Math.max(0.6, Math.min(6, prevZoom * factor));
+        const ratio = prevZoom / this.viewZoom;
+        this.viewPanX = cursor.x - (cursor.x - this.viewPanX) * ratio;
+        this.viewPanY = cursor.y - (cursor.y - this.viewPanY) * ratio;
+        this.applyViewBoxLive(svg);
+      }, { passive: false });
+
+      // Touch Pinch-Zoom & 2-Finger Pan
+      svg.addEventListener('touchstart', ev => {
+        if (ev.touches.length === 2) {
+          ev.preventDefault();
+          const [t1, t2] = [ev.touches[0], ev.touches[1]];
+          const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+          const midX = (t1.clientX + t2.clientX) / 2;
+          const midY = (t1.clientY + t2.clientY) / 2;
+          this.pinchState = {
+            startDist: Math.max(10, dist),
+            startZoom: this.viewZoom,
+            startPanX: this.viewPanX,
+            startPanY: this.viewPanY,
+            startMidClient: { x: midX, y: midY },
+            startMidSvg: clientToSvgUnits(midX, midY)
+          };
+        }
+      }, { passive: false });
+
+      svg.addEventListener('touchmove', ev => {
+        if (ev.touches.length === 2 && this.pinchState) {
+          ev.preventDefault();
+          const [t1, t2] = [ev.touches[0], ev.touches[1]];
+          const dist = Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+          const midX = (t1.clientX + t2.clientX) / 2;
+          const midY = (t1.clientY + t2.clientY) / 2;
+          const rect = svg.getBoundingClientRect();
+          const nextZoom = Math.max(0.6, Math.min(6, this.pinchState.startZoom * (dist / this.pinchState.startDist)));
+          this.viewZoom = nextZoom;
+          const vw = SVG_W / nextZoom;
+          const vh = SVG_H / nextZoom;
+          const fracX = (midX - rect.left) / Math.max(1, rect.width);
+          const fracY = (midY - rect.top) / Math.max(1, rect.height);
+          this.viewPanX = this.pinchState.startMidSvg.x - fracX * vw;
+          this.viewPanY = this.pinchState.startMidSvg.y - fracY * vh;
+          this.applyViewBoxLive(svg);
+        }
+      }, { passive: false });
+
+      svg.addEventListener('touchend', ev => {
+        if (ev.touches.length < 2) this.pinchState = null;
+      });
+
+      // Stage Pan (in 'pan' tool OR middle-mouse drag in any tool)
+      svg.addEventListener('pointerdown', ev => {
+        if (this.pinchState) return;
+        const isPanTrigger = (this.mapTool === 'pan') || (ev.button === 1);
+        if (!isPanTrigger) return;
+        ev.preventDefault();
+        this.panningState = {
+          pointerId: ev.pointerId,
+          startClientX: ev.clientX,
+          startClientY: ev.clientY,
+          startPanX: this.viewPanX,
+          startPanY: this.viewPanY
+        };
+        if (svg.setPointerCapture) {
+          try { svg.setPointerCapture(ev.pointerId); } catch (_) {}
+        }
+      });
+
+      svg.addEventListener('pointermove', ev => {
+        if (this.panningState) {
+          const rect = svg.getBoundingClientRect();
+          const vw = SVG_W / this.viewZoom;
+          const vh = SVG_H / this.viewZoom;
+          const dxSvg = ((ev.clientX - this.panningState.startClientX) / Math.max(1, rect.width)) * vw;
+          const dySvg = ((ev.clientY - this.panningState.startClientY) / Math.max(1, rect.height)) * vh;
+          this.viewPanX = this.panningState.startPanX - dxSvg;
+          this.viewPanY = this.panningState.startPanY - dySvg;
+          this.applyViewBoxLive(svg);
+          return;
+        }
+        // Live measure preview line
+        if (this.mapTool === 'measure' && this.measureStartPt) {
+          const pt = getPctCoords(ev);
+          const line = document.getElementById('measurePreviewLine');
+          const txt = document.getElementById('measurePreviewText');
+          if (line && txt) {
+            const x1 = (this.measureStartPt.x / 100) * SVG_W;
+            const y1 = (this.measureStartPt.y / 100) * SVG_H;
+            const x2 = (pt.x / 100) * SVG_W;
+            const y2 = (pt.y / 100) * SVG_H;
+            line.setAttribute('x2', x2);
+            line.setAttribute('y2', y2);
+            txt.setAttribute('x', (x1 + x2) / 2);
+            txt.setAttribute('y', (y1 + y2) / 2 - 10);
+            const distMm = measurePctDistanceMm(this.measureStartPt.x, this.measureStartPt.y, pt.x, pt.y, drw);
+            txt.textContent = formatDistanceLabel(distMm, getEffectiveCadBounds(drw).calibrated);
+          }
+        }
+      });
+
+      svg.addEventListener('pointerup', () => { this.panningState = null; });
+      svg.addEventListener('pointercancel', () => { this.panningState = null; });
 
       // Pin select & drag
       svg.querySelectorAll('[data-pin-id]').forEach(pinEl => {
         pinEl.addEventListener('pointerdown', ev => {
-          if (this.mapTool !== 'select') return;
+          if (this.mapTool !== 'select' || ev.button === 1) return;
           ev.stopPropagation();
           const pinId = pinEl.dataset.pinId;
           const pin = (drw.pins || []).find(p => p.id === pinId);
@@ -1246,8 +1727,8 @@ export class BuildingDrawingController {
           const pt = getPctCoords(ev);
           const nextX = Math.max(2, Math.min(98, this.draggingPin.origX + (pt.x - this.draggingPin.startPct.x)));
           const nextY = Math.max(3, Math.min(97, this.draggingPin.origY + (pt.y - this.draggingPin.startPct.y)));
-          const tx = ((nextX - this.draggingPin.origX) / 100) * 1000;
-          const ty = ((nextY - this.draggingPin.origY) / 100) * 650;
+          const tx = ((nextX - this.draggingPin.origX) / 100) * SVG_W;
+          const ty = ((nextY - this.draggingPin.origY) / 100) * SVG_H;
           pinEl.setAttribute('transform', `translate(${tx}, ${ty})`);
         });
 
@@ -1274,10 +1755,39 @@ export class BuildingDrawingController {
         });
       });
 
-      // Canvas click for adding pins / rooms / pipes
+      // Canvas click for adding pins / rooms / pipes / measuring distance
       svg.addEventListener('click', async ev => {
+        if (this.mapTool === 'pan') return;
         if (ev.target.closest('[data-pin-id]') && this.mapTool === 'select') return;
         const pt = getPctCoords(ev);
+
+        if (this.mapTool === 'measure') {
+          if (!this.measureStartPt) {
+            this.measureStartPt = pt;
+            this.render();
+          } else {
+            const lblEl = document.getElementById('mapMeasureLabel');
+            const label = lblEl ? lblEl.value.trim() : '';
+            if (!Array.isArray(drw.measurements)) drw.measurements = [];
+            const newM = {
+              id: 'ms_' + Date.now(),
+              label,
+              x1: this.measureStartPt.x,
+              y1: this.measureStartPt.y,
+              x2: pt.x,
+              y2: pt.y
+            };
+            drw.measurements.unshift(newM);
+            this.calibratingMeasureId = newM.id;
+            this.measureStartPt = null;
+            drw.updatedAt = new Date().toISOString();
+            await this.persistDB();
+            const dStr = formatDistanceLabel(measurePctDistanceMm(newM.x1, newM.y1, newM.x2, newM.y2, drw), getEffectiveCadBounds(drw).calibrated);
+            this.showToast(`거리 측정 완료: ${dStr}`);
+            this.render();
+          }
+          return;
+        }
 
         if (this.mapTool === 'add_equip') {
           const sel = document.getElementById('mapPickEquip');
@@ -1388,7 +1898,7 @@ export class BuildingDrawingController {
       });
     });
 
-    // Inspector: Drawing meta / rooms / pipes
+    // Inspector: Drawing meta / rooms / pipes / measurements
     const btnSaveDrwMeta = document.getElementById('btnSaveDrwMeta');
     if (btnSaveDrwMeta) {
       btnSaveDrwMeta.addEventListener('click', async () => {
@@ -1412,6 +1922,25 @@ export class BuildingDrawingController {
         drw.pipes = (drw.pipes || []).filter(p => p.id !== btn.dataset.delPipe);
         await this.persistDB();
         this.render();
+      });
+    });
+    pane.querySelectorAll('[data-del-measure]').forEach(btn => {
+      btn.addEventListener('click', async () => {
+        drw.measurements = (drw.measurements || []).filter(m => m.id !== btn.dataset.delMeasure);
+        if (this.calibratingMeasureId === btn.dataset.delMeasure) this.calibratingMeasureId = null;
+        await this.persistDB();
+        this.render();
+      });
+    });
+    pane.querySelectorAll('[data-pick-calib]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        this.calibratingMeasureId = btn.dataset.pickCalib;
+        this.mapTool = 'measure';
+        this.render();
+        setTimeout(() => {
+          const inp = document.getElementById('inpCalibRealMeters');
+          if (inp) inp.focus();
+        }, 40);
       });
     });
 

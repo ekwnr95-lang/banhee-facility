@@ -6,6 +6,7 @@ import {
   isCadFileName,
   parseCadFile,
   renderCadToCanvasData,
+  renderCadCategoryLayers,
   buildCadAiDigest,
   extractCandidatesOfflineFromCad,
   inferDrawingMetadata
@@ -639,6 +640,15 @@ export class DrawingBatchController {
       });
 
       const baseImageUrl = (item.drawingFile && item.drawingFile.previewImageUrl) || '';
+      let cadBounds = (item.cadRenderCache && item.cadRenderCache.cadBounds) || null;
+      let cadLayerImages = null;
+      if (item.parsedCad) {
+        try {
+          const split = renderCadCategoryLayers(item.parsedCad, item.cadEnabledLayers, item.cadRenderOpts || {});
+          cadBounds = split.cadBounds || cadBounds;
+          cadLayerImages = split.layers;
+        } catch (_) {}
+      }
       const newDrw = {
         id: `drw_${Date.now()}_${dIdx}`,
         drawingNo: item.drawingNo || '',
@@ -648,11 +658,26 @@ export class DrawingBatchController {
         systemDomain: item.autoSystem || '종합',
         sourceFileName: item.fileName || '',
         baseImageUrl,
+        cadBounds,
+        scaleMmPerSvgUnit: null,
+        cadLayerImages,
+        layerVis: {
+          bg: true,
+          cadArch: true,
+          cadEquip: true,
+          cadAnnot: false,
+          rooms: true,
+          pipes: true,
+          pins: true,
+          dims: true,
+          grid: true
+        },
         viewMode: baseImageUrl ? (rooms.length ? 'hybrid' : 'original') : 'reconstructed',
         summary: analysis.summary || '일괄 도면 분류·분석으로 생성됨 · 핀 이동 및 현장 사진 첨부로 업데이트하세요.',
         rooms,
         pipes,
         pins,
+        measurements: [],
         updatedAt: new Date().toISOString()
       };
       createdDrawings.push(newDrw);

@@ -202,6 +202,41 @@ export function normalizeDrawingObj(raw) {
       verified: Boolean(pin.verified),
       note: String(pin.note || '').trim()
     })) : [],
+    cadBounds: (raw.cadBounds && Number.isFinite(Number(raw.cadBounds.viewMaxX))) ? {
+      viewMinX: Number(raw.cadBounds.viewMinX),
+      viewMaxX: Number(raw.cadBounds.viewMaxX),
+      viewMinY: Number(raw.cadBounds.viewMinY),
+      viewMaxY: Number(raw.cadBounds.viewMaxY),
+      units: String(raw.cadBounds.units || 'mm'),
+      origin: String(raw.cadBounds.origin || 'dwg')
+    } : null,
+    scaleMmPerSvgUnit: (Number.isFinite(Number(raw.scaleMmPerSvgUnit)) && Number(raw.scaleMmPerSvgUnit) > 0)
+      ? Number(raw.scaleMmPerSvgUnit)
+      : null,
+    cadLayerImages: (raw.cadLayerImages && typeof raw.cadLayerImages === 'object') ? {
+      arch: typeof raw.cadLayerImages.arch === 'string' ? raw.cadLayerImages.arch : '',
+      equip: typeof raw.cadLayerImages.equip === 'string' ? raw.cadLayerImages.equip : '',
+      annotation: typeof raw.cadLayerImages.annotation === 'string' ? raw.cadLayerImages.annotation : ''
+    } : null,
+    layerVis: (raw.layerVis && typeof raw.layerVis === 'object') ? {
+      bg: raw.layerVis.bg !== false,
+      cadArch: raw.layerVis.cadArch !== false,
+      cadEquip: raw.layerVis.cadEquip !== false,
+      cadAnnot: Boolean(raw.layerVis.cadAnnot),
+      rooms: raw.layerVis.rooms !== false,
+      pipes: raw.layerVis.pipes !== false,
+      pins: raw.layerVis.pins !== false,
+      dims: raw.layerVis.dims !== false,
+      grid: raw.layerVis.grid !== false
+    } : null,
+    measurements: Array.isArray(raw.measurements) ? raw.measurements.map(m => ({
+      id: String(m.id || ('ms_' + Math.random().toString(36).slice(2, 7))),
+      label: String(m.label || '').trim(),
+      x1: clamp(m.x1, 0, 100),
+      y1: clamp(m.y1, 0, 100),
+      x2: clamp(m.x2, 0, 100),
+      y2: clamp(m.y2, 0, 100)
+    })) : [],
     updatedAt: raw.updatedAt || new Date().toISOString()
   };
 }

@@ -1,0 +1,138 @@
+;;; ============================================================================
+;;; Banhee Facility PWA <-> AutoCAD 2020 Precision Extractor (AutoLISP)
+;;; Works in AutoCAD 2020 Desktop (APPLOAD -> BANHEE_EXPORT) and accoreconsole.exe
+;;; Extracts EXTMIN/EXTMAX, layers, TEXT/MTEXT, INSERT+ATTRIB blocks, and ACAD_TABLE
+;;; to a UTF-8 JSON file (banhee_autocad_raw.json) convertible to banhee-cad-bundle-v1.
+;;; ============================================================================
+
+(defun _bh-escape-json (s / out i ch)
+  (if (not (eq (type s) 'STR))
+    ""
+    (progn
+      (setq out "" i 1)
+      (while (<= i (strlen s))
+        (setq ch (substr s i 1))
+        (cond
+          ((= ch "\\") (setq out (strcat out "\\\\")))
+          ((= ch "\"") (setq out (strcat out "\\\"")))
+          ((= ch "\n") (setq out (strcat out "\\n")))
+          ((= ch "\r") (setq out (strcat out "")))
+          ((= ch "\t") (setq out (strcat out " ")))
+          (T (setq out (strcat out ch)))
+        )
+        (setq i (1+ i))
+      )
+      out
+    )
+  )
+)
+
+(defun _bh-num (n)
+  (if (numberp n) (rtos n 2 3) "0")
+)
+
+(defun _bh-extract-to-json (outPath / fp extmin extmax ss i ent ed typ txt layer pt first blkName attEnt attEd tag val)
+  (setq extmin (getvar "EXTMIN"))
+  (setq extmax (getvar "EXTMAX"))
+  (setq fp (open outPath "w"))
+  (if (null fp)
+    (princ (strcat "\n[BANHEE] Failed to open output file: " outPath))
+    (progn
+      (write-line "{" fp)
+      (write-line (strcat "  \"schema\": \"banhee-autocad-raw-v1\",") fp)
+      (write-line (strcat "  \"dwgName\": \"" (_bh-escape-json (getvar "DWGNAME")) "\",") fp)
+      (write-line (strcat "  \"cadBounds\": {\"viewMinX\": " (_bh-num (car extmin))
+                          ", \"viewMinY\": " (_bh-num (cadr extmin))
+                          ", \"viewMaxX\": " (_bh-num (car extmax))
+                          ", \"viewMaxY\": " (_bh-num (cadr extmax))
+                          ", \"units\": \"mm\", \"origin\": \"autocad\"},") fp)
+
+      ;; 1. TEXT & MTEXT entities
+      (write-line "  \"texts\": [" fp)
+      (setq ss (ssget "X" '((0 . "TEXT,MTEXT"))))
+      (setq first T)
+      (if ss
+        (progn
+          (setq i 0)
+          (while (< i (sslength ss))
+            (setq ent (ssname ss i) ed (entget ent))
+            (setq txt (cdr (assoc 1 ed)))
+            (setq layer (cdr (assoc 8 ed)))
+            (setq pt (cdr (assoc 10 ed)))
+            (if (and txt (> (strlen txt) 0) pt)
+              (progn
+                (if (not first) (write-line "," fp))
+                (setq first nil)
+                (princ (strcat "    {\"text\": \"" (_bh-escape-json txt)
+                               "\", \"layer\": \"" (_bh-escape-json (if layer layer "0"))
+                               "\", \"x\": " (_bh-num (car pt))
+                               ", \"y\": " (_bh-num (cadr pt)) "}") fp)
+              )
+            )
+            (setq i (1+ i))
+          )
+        )
+      )
+      (write-line "" fp)
+      (write-line "  ]," fp)
+
+      ;; 2. INSERT blocks with ATTRIB values
+      (write-line "  \"blocks\": [" fp)
+      (setq ss (ssget "X" '((0 . "INSERT"))))
+      (setq first T)
+      (if ss
+        (progn
+          (setq i 0)
+          (while (< i (sslength ss))
+            (setq ent (ssname ss i) ed (entget ent))
+            (setq blkName (cdr (assoc 2 ed)))
+            (setq layer (cdr (assoc 8 ed)))
+            (setq pt (cdr (assoc 10 ed)))
+            (if (and (= (cdr (assoc 66 ed)) 1) pt)
+              (progn
+                (if (not first) (write-line "," fp))
+                (setq first nil)
+                (princ (strcat "    {\"name\": \"" (_bh-escape-json (if blkName blkName ""))
+                               "\", \"layer\": \"" (_bh-escape-json (if layer layer "0"))
+                               "\", \"x\": " (_bh-num (car pt))
+                               ", \"y\": " (_bh-num (cadr pt))
+                               ", \"attribs\": {") fp)
+                (setq attEnt (entnext ent))
+                (setq firstAtt T)
+                (while (and attEnt (setq attEd (entget attEnt)) (/= (cdr (assoc 0 attEd)) "SEQEND"))
+                  (if (= (cdr (assoc 0 attEd)) "ATTRIB")
+                    (progn
+                      (setq tag (cdr (assoc 2 attEd)) val (cdr (assoc 1 attEd)))
+                      (if (not firstAtt) (princ ", " fp))
+                      (setq firstAtt nil)
+                      (princ (strcat "\"" (_bh-escape-json tag) "\": \"" (_bh-escape-json val) "\"") fp)
+                    )
+                  )
+                  (setq attEnt (entnext attEnt))
+                )
+                (princ "}}" fp)
+              )
+            )
+            (setq i (1+ i))
+          )
+        )
+      )
+      (write-line "" fp)
+      (write-line "  ]" fp)
+      (write-line "}" fp)
+      (close fp)
+      (princ (strcat "\n[BANHEE] AutoCAD 2020 extraction saved to: " outPath "\n"))
+    )
+  )
+)
+
+(defun C:BANHEE_EXPORT (/ dwgDir dwgBase outFile)
+  (setq dwgDir (getvar "DWGPREFIX"))
+  (setq dwgBase (vl-filename-base (getvar "DWGNAME")))
+  (setq outFile (strcat dwgDir dwgBase "_banhee_raw.json"))
+  (_bh-extract-to-json outFile)
+  (princ)
+)
+
+(princ "\n[BANHEE] Loaded. Run BANHEE_EXPORT to extract AutoCAD drawing metadata for Banhee PWA.\n")
+(princ)

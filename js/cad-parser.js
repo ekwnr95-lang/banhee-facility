@@ -941,16 +941,184 @@ export function renderCadToCanvasData(parsedCad, enabledLayersSet, options = {})
     }
   }
 
+  const viewMinX = bounds.minX - offsetX / scale;
+  const viewMaxX = bounds.minX + (width - offsetX) / scale;
+  const viewMinY = bounds.minY - offsetY / scale;
+  const viewMaxY = bounds.minY + (height - offsetY) / scale;
+
   const dataUrl = canvas.toDataURL('image/png');
   return {
     dataUrl,
     width,
     height,
     bounds,
+    cadBounds: {
+      viewMinX: Math.round(viewMinX * 100) / 100,
+      viewMaxX: Math.round(viewMaxX * 100) / 100,
+      viewMinY: Math.round(viewMinY * 100) / 100,
+      viewMaxY: Math.round(viewMaxY * 100) / 100,
+      units: 'mm',
+      origin: 'dwg'
+    },
     hasOutliers,
     visibleGeomCount,
     visibleTextCount,
     projectToPct
+  };
+}
+
+/**
+ * CAD 도면을 3개 투명 레이어 PNG(건축/벽체, 기계/설비, 주석/치수)로 분리 렌더링합니다.
+ * 도면 뷰어에서 60fps 실시간 레이어 켜기/끄기 토글에 사용됩니다.
+ */
+export function renderCadCategoryLayers(parsedCad, enabledLayersSet, options = {}) {
+  const {
+    width = 1600,
+    height = 1040,
+    smartFit = true,
+    showTexts = true
+  } = options;
+
+  const isOn = layer => !enabledLayersSet || enabledLayersSet.has(layer);
+  const samplePts = [];
+  for (let i = 0; i < parsedCad.segments.length; i++) {
+    const s = parsedCad.segments[i];
+    if (!isOn(s.layer)) continue;
+    for (let j = 0; j < s.pts.length; j += Math.max(1, Math.floor(s.pts.length / 4))) {
+      samplePts.push(s.pts[j]);
+    }
+  }
+  for (let i = 0; i < parsedCad.circles.length; i++) {
+    const c = parsedCad.circles[i];
+    if (isOn(c.layer)) samplePts.push([c.cx, c.cy]);
+  }
+  for (let i = 0; i < parsedCad.arcs.length; i++) {
+    const a = parsedCad.arcs[i];
+    if (isOn(a.layer)) samplePts.push([a.cx, a.cy]);
+  }
+  if (showTexts) {
+    for (let i = 0; i < parsedCad.texts.length; i++) {
+      const t = parsedCad.texts[i];
+      if (isOn(t.layer)) samplePts.push([t.x, t.y]);
+    }
+  }
+
+  const { fullBounds, smartBounds, hasOutliers } = computeSmartBounds(samplePts);
+  const bounds = (smartFit && hasOutliers) ? smartBounds : fullBounds;
+  const padPx = 48;
+  const drawW = width - padPx * 2;
+  const drawH = height - padPx * 2;
+  const spanX = Math.max(1e-6, bounds.maxX - bounds.minX);
+  const spanY = Math.max(1e-6, bounds.maxY - bounds.minY);
+  const scale = Math.min(drawW / spanX, drawH / spanY);
+  const offsetX = padPx + (drawW - spanX * scale) / 2;
+  const offsetY = padPx + (drawH - spanY * scale) / 2;
+
+  const toCanvasX = x => offsetX + (x - bounds.minX) * scale;
+  const toCanvasY = y => height - (offsetY + (y - bounds.minY) * scale);
+
+  const catByLayer = new Map();
+  (parsedCad.layers || []).forEach(l => catByLayer.set(l.rawName, l.category || 'other'));
+  const bucketOf = rawLayer => {
+    const c = catByLayer.get(rawLayer) || classifyLayerCategory(rawLayer);
+    if (c === 'equip') return 'equip';
+    if (c === 'annotation') return 'annotation';
+    return 'arch';
+  };
+
+  const makeBucket = () => {
+    const cv = document.createElement('canvas');
+    cv.width = width;
+    cv.height = height;
+    const ctx = cv.getContext('2d');
+    ctx.lineCap = 'round';
+    ctx.lineJoin = 'round';
+    return { cv, ctx, count: 0 };
+  };
+  const buckets = { arch: makeBucket(), equip: makeBucket(), annotation: makeBucket() };
+
+  for (let i = 0; i < parsedCad.segments.length; i++) {
+    const s = parsedCad.segments[i];
+    const b = buckets[bucketOf(s.layer)];
+    b.ctx.beginPath();
+    for (let j = 0; j < s.pts.length; j++) {
+      const cx = toCanvasX(s.pts[j][0]);
+      const cy = toCanvasY(s.pts[j][1]);
+      if (j === 0) b.ctx.moveTo(cx, cy);
+      else b.ctx.lineTo(cx, cy);
+    }
+    if (s.closed) b.ctx.closePath();
+    b.ctx.strokeStyle = bucketOf(s.layer) === 'arch' ? '#64748b' : s.color;
+    b.ctx.lineWidth = bucketOf(s.layer) === 'equip' ? 1.6 : 1.1;
+    b.ctx.stroke();
+    b.count++;
+  }
+
+  for (let i = 0; i < parsedCad.circles.length; i++) {
+    const c = parsedCad.circles[i];
+    const rPx = c.r * scale;
+    if (rPx < 0.4 || rPx > width * 2) continue;
+    const b = buckets[bucketOf(c.layer)];
+    b.ctx.beginPath();
+    b.ctx.arc(toCanvasX(c.cx), toCanvasY(c.cy), rPx, 0, Math.PI * 2);
+    b.ctx.strokeStyle = bucketOf(c.layer) === 'arch' ? '#64748b' : c.color;
+    b.ctx.lineWidth = bucketOf(c.layer) === 'equip' ? 1.6 : 1.1;
+    b.ctx.stroke();
+    b.count++;
+  }
+
+  for (let i = 0; i < parsedCad.arcs.length; i++) {
+    const a = parsedCad.arcs[i];
+    const rPx = a.r * scale;
+    if (rPx < 0.4 || rPx > width * 2) continue;
+    const b = buckets[bucketOf(a.layer)];
+    b.ctx.beginPath();
+    b.ctx.arc(toCanvasX(a.cx), toCanvasY(a.cy), rPx, -a.startAngle, -a.endAngle, true);
+    b.ctx.strokeStyle = bucketOf(a.layer) === 'arch' ? '#64748b' : a.color;
+    b.ctx.lineWidth = 1.2;
+    b.ctx.stroke();
+    b.count++;
+  }
+
+  if (showTexts) {
+    const maxTexts = 1800;
+    const step = parsedCad.texts.length > maxTexts ? Math.ceil(parsedCad.texts.length / maxTexts) : 1;
+    for (let i = 0; i < parsedCad.texts.length; i += step) {
+      const t = parsedCad.texts[i];
+      const cx = toCanvasX(t.x);
+      const cy = toCanvasY(t.y);
+      if (cx < -100 || cx > width + 100 || cy < -50 || cy > height + 50) continue;
+      const b = buckets[bucketOf(t.layer)];
+      b.ctx.textBaseline = 'middle';
+      const fontPx = Math.max(9, Math.min(19, (t.height || 10) * scale * 0.95));
+      b.ctx.font = `600 ${fontPx.toFixed(1)}px "Malgun Gothic", "Apple SD Gothic Neo", sans-serif`;
+      b.ctx.fillStyle = t.color === '#cbd5e1' ? '#475569' : t.color;
+      b.ctx.fillText(t.text.slice(0, 44), cx, cy);
+      b.count++;
+    }
+  }
+
+  const cadBounds = {
+    viewMinX: Math.round((bounds.minX - offsetX / scale) * 100) / 100,
+    viewMaxX: Math.round((bounds.minX + (width - offsetX) / scale) * 100) / 100,
+    viewMinY: Math.round((bounds.minY - offsetY / scale) * 100) / 100,
+    viewMaxY: Math.round((bounds.minY + (height - offsetY) / scale) * 100) / 100,
+    units: 'mm',
+    origin: 'dwg'
+  };
+
+  return {
+    cadBounds,
+    layers: {
+      arch: buckets.arch.count > 0 ? buckets.arch.cv.toDataURL('image/png') : '',
+      equip: buckets.equip.count > 0 ? buckets.equip.cv.toDataURL('image/png') : '',
+      annotation: buckets.annotation.count > 0 ? buckets.annotation.cv.toDataURL('image/png') : ''
+    },
+    counts: {
+      arch: buckets.arch.count,
+      equip: buckets.equip.count,
+      annotation: buckets.annotation.count
+    }
   };
 }
 
