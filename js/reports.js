@@ -4,6 +4,7 @@ import { FORM1_COVER_LEFT, FORM1_COVER_RIGHT, getForm1Template } from './invento
 import { ensureInventorySpec, buildInventorySpecFromValues, countFilledInventorySpec } from './spec-editor.js';
 import { escapeHtml, sortLogs } from './utils.js';
 import { buildEquipmentQrPayload, generateQrSvg } from './qr.js';
+import { getEquipmentStatutoryTip } from './statutory-tips.js';
 
 export function findCheckLogForPeriod(eq, year, half) {
   const start = half === '상반기' ? `${year}-01-01` : `${year}-07-01`;
@@ -717,6 +718,21 @@ export function renderIndividualChecklistPageHtml({
   const defaultCycle = eq ? defaultCycleShort(eq.cycle) : '';
   const cycles = ['일일', '주간', '월간', '분기', '반기'];
 
+  const eqTip = eq ? getEquipmentStatutoryTip(eq.cat) : null;
+  const fieldHintBox = (interactive && eq && eqTip) ? `
+    <details class="f2-practitioner-tip no-print">
+      <summary>
+        <span>이 설비 현장 점검 기준치 · 실무 조치 TIP 보기 <small>(인쇄 시 자동 제외)</small></span>
+        <span class="badge badge-primary">실무 기준</span>
+      </summary>
+      <div class="f2-practitioner-tip-body">
+        ${eqTip.fieldCriteria ? `<div><strong>정량 기준치:</strong> ${escapeHtml(eqTip.fieldCriteria)}</div>` : ''}
+        ${eqTip.actionTip ? `<div><strong>현장 조치 요령:</strong> ${escapeHtml(eqTip.actionTip)}</div>` : ''}
+        ${eqTip.otherLaw ? `<div><strong>타 법령 연계:</strong> ${escapeHtml(eqTip.otherLaw)}</div>` : ''}
+      </div>
+    </details>
+  ` : '';
+
   const editBar = (interactive && eq) ? `
     <div class="f2-edit-bar no-print" data-checklist-equip="${escapeHtml(eq.id)}">
       <span class="f2-edit-hint">셀을 클릭해 <strong>점검주기(V)</strong>와 <strong>점검결과(○/×//)</strong>를 체크한 뒤 저장하세요.</span>
@@ -726,6 +742,7 @@ export function renderIndividualChecklistPageHtml({
         <button type="button" class="btn btn-primary btn-xs" data-f2-save="${escapeHtml(eq.id)}">이 점검표 저장</button>
       </div>
     </div>
+    ${fieldHintBox}
   ` : '';
 
   // 28쪽 특수 양식: 자동제어 중앙감시반

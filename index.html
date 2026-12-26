@@ -10,11 +10,11 @@
   <meta name="apple-mobile-web-app-title" content="반희설비">
   <meta name="description" content="반희설비 · 기계설비유지관리자 전용 오프라인 PWA · 명판 AI 스캔 · 건축물·DWG 도면 · 법정 서식 출력 · Google Drive DB 동기화">
   <title>반희설비 · 기계설비 유지관리 PWA</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=1.8.1">
+  <link rel="manifest" href="./manifest.webmanifest?v=1.9.0">
   <link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png?v=1.1.0">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=1.1.0">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png?v=1.1.0">
-  <link rel="stylesheet" href="./css/styles.css?v=1.8.1">
+  <link rel="stylesheet" href="./css/styles.css?v=1.9.0">
 </head>
 <body>
 <div class="app-shell">
@@ -430,7 +430,7 @@
 
       <details id="reportSamplePlanDetails" class="card site-meta-details no-print" style="margin-bottom:14px;">
         <summary class="site-meta-summary">
-          <span>[별표 2] 성능점검 법정 수량산출 자동계산 · [별표 3] 검토사항 가이드</span>
+          <span>외주 성능점검 발주·검수 참고 — [별표 2] 수량산출 자동계산 · [별표 3] 검토사항</span>
           <span class="badge badge-primary" id="reportSampleBadge">자동 산출</span>
         </summary>
         <div id="reportSamplePlanBody" style="margin-top:12px;"></div>
@@ -739,20 +739,21 @@
 
 <!-- Statutory Compliance & Practical TIP Modal -->
 <div id="lawGuideModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="lawGuideTitle">
-  <div class="modal-card" style="max-width:780px;">
+  <div class="modal-card" style="max-width:860px;">
     <div class="modal-head">
       <div>
-        <h2 class="modal-title" id="lawGuideTitle">기계설비 법령 준수 진단 · 실무 TIP</h2>
-        <div class="modal-sub">국가법령정보센터(law.go.kr) 현행 원문 기준 · 2026.12.17 시행 개정 「기계설비법」 반영</div>
+        <h2 class="modal-title" id="lawGuideTitle">유지관리자 실무 가이드 · 법령 진단 · TIP</h2>
+        <div class="modal-sub">2026.12.17 현행 「기계설비법」 2차 검증 · 푸른기술 교육교재 · 서울형 매뉴얼 반영 (성능점검표 작성 기능 제외 · 실무자 전용)</div>
       </div>
       <button type="button" class="modal-close" id="btnCloseLawGuide" aria-label="닫기">&times;</button>
     </div>
 
-    <div class="seg-tabs" role="tablist">
+    <div class="seg-tabs law-modal-tabs" role="tablist">
       <button type="button" class="seg-btn active" data-law-tab="audit">우리 현장 진단</button>
-      <button type="button" class="seg-btn" data-law-tab="sample">별표 2 수량산출</button>
-      <button type="button" class="seg-btn" data-law-tab="rules">선임·교육·과태료</button>
-      <button type="button" class="seg-btn" data-law-tab="tips">실무 TIP · 원문</button>
+      <button type="button" class="seg-btn" data-law-tab="sample">별표 2 수량 · 검수</button>
+      <button type="button" class="seg-btn" data-law-tab="field">현장 기준 · 계산기</button>
+      <button type="button" class="seg-btn" data-law-tab="rules">선임 · 교육 · 과태료</button>
+      <button type="button" class="seg-btn" data-law-tab="tips">실무 TIP</button>
     </div>
 
     <div id="lawGuideBody" class="law-guide-body"></div>

@@ -611,6 +611,8 @@ export function normalizeSiteObj(raw, fallbackMeta) {
     managerAppointedDate: String(s.managerAppointedDate || bInfo.managerAppointedDate || '').trim(),
     buildings,
     manualChecks: (s.manualChecks && typeof s.manualChecks === 'object') ? { ...s.manualChecks } : {},
+    safetyChecks: (s.safetyChecks && typeof s.safetyChecks === 'object') ? { ...s.safetyChecks } : {},
+    vendorAuditChecks: (s.vendorAuditChecks && typeof s.vendorAuditChecks === 'object') ? { ...s.vendorAuditChecks } : {},
     facilityMeta: { ...meta },
     buildingInfo: bInfo,
     drawings,

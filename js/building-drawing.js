@@ -34,6 +34,7 @@ import {
 import {
   evaluateStatutoryAppointment,
   computePerformanceBaseline,
+  evaluateManualCompliance,
   MANUAL_CHECKLIST_ITEMS
 } from './statutory-tips.js';
 import { DrawingBatchController } from './drawing-batch.js';
@@ -298,14 +299,20 @@ export class BuildingDrawingController {
       subUse: b.subUse
     });
     const bRule = evaluateStatutoryRequirement(b);
-    const bBaseline = computePerformanceBaseline(b.approvalDate);
+    const siteScope = {
+      area: rollupRule.area,
+      households: rollupRule.households,
+      isApt: rollupRule.isApt,
+      mainUse: rollup.mainUseCombined || b.mainUse
+    };
+    const bBaseline = computePerformanceBaseline(b.approvalDate, siteScope);
     const allBaselines = site.buildings
-      .map(it => ({ name: it.name, base: computePerformanceBaseline(it.approvalDate) }))
+      .map(it => ({ name: it.name, base: computePerformanceBaseline(it.approvalDate, siteScope) }))
       .filter(x => x.base)
       .sort((a, c) => a.base.daysLeft - c.base.daysLeft);
     const siteBaseline = allBaselines[0] || null;
     const manualChecks = (site.manualChecks && typeof site.manualChecks === 'object') ? site.manualChecks : {};
-    const manualDone = MANUAL_CHECKLIST_ITEMS.filter(it => Boolean(manualChecks[it.id])).length;
+    const manualComp = evaluateManualCompliance(site);
 
     const ledgerFields = [
       ['name', '동(건물) 명칭'],
@@ -392,17 +399,21 @@ export class BuildingDrawingController {
         </div>
       </div>
 
-      <!-- 1.5 고시 제6조 유지관리지침서 6종 비치 자가체크 -->
+      <!-- 1.5 고시 제6조 유지관리지침서 6종 비치 자가체크 (부칙 제2조 기존건축물 특례 반영) -->
       <details class="card site-meta-details" style="margin-bottom:14px;">
         <summary class="site-meta-summary">
-          <span>유지관리지침서 6종 구비 체크 <small style="font-weight:400;color:var(--text-muted);">(기계설비 유지관리기준 제6조 · 성능점검 시 필수 검토)</small></span>
-          <span class="badge ${manualDone === MANUAL_CHECKLIST_ITEMS.length ? 'badge-ok' : 'badge-warn'}">${manualDone} / ${MANUAL_CHECKLIST_ITEMS.length} 구비</span>
+          <span>유지관리지침서 구비 체크 <small style="font-weight:400;color:var(--text-muted);">(${manualComp.isExistingExempt ? '기존건축물 부칙 제2조 특례 · 필수 2종' : '기계설비 유지관리기준 제6조 · 6종'})</small></span>
+          <span class="badge ${manualComp.isCompliant ? 'badge-ok' : 'badge-warn'}">${manualComp.isExistingExempt ? `필수 ${manualComp.requiredDone}/${manualComp.requiredCount} · 전체 ${manualComp.checkedTotal}/${manualComp.totalCount}` : `${manualComp.checkedTotal} / ${manualComp.totalCount} 구비`}</span>
         </summary>
-        <div style="display:flex;flex-direction:column;gap:7px;margin-top:12px;">
+        ${manualComp.isExistingExempt ? `<div class="drive-status-box ok" style="margin-top:10px;font-size:12px;"><strong>기존건축물 특례 적용(고시 부칙 제2조):</strong> 2021.08.09 이전 완공 건축물은 <strong>준공도면</strong>과 <strong>시스템 운용 매뉴얼</strong> 2종만 필수 구비하며, 시방서·계산서·제조사 성적서 및 확인표/확인서 4종은 구비한 것으로 간주됩니다.</div>` : ''}
+        <div style="display:flex;flex-direction:column;gap:7px;margin-top:10px;">
           ${MANUAL_CHECKLIST_ITEMS.map(item => `
-            <label class="check-row" style="padding:7px 10px;">
-              <input type="checkbox" data-manual-chk="${escapeHtml(item.id)}" ${manualChecks[item.id] ? 'checked' : ''}>
-              <span style="font-size:12.5px;">${escapeHtml(item.label)}</span>
+            <label class="check-row" style="padding:7px 10px;align-items:flex-start;">
+              <input type="checkbox" data-manual-chk="${escapeHtml(item.id)}" ${manualChecks[item.id] ? 'checked' : ''} style="margin-top:2px;">
+              <span style="font-size:12.5px;line-height:1.45;">
+                ${escapeHtml(item.label)}
+                ${manualComp.isExistingExempt ? (item.requiredForExisting ? ' <span class="badge badge-primary" style="font-size:10px;">기존 필수</span>' : ' <span class="badge badge-ok" style="font-size:10px;">특례 간주</span>') : ''}
+              </span>
             </label>
           `).join('')}
         </div>

@@ -38,7 +38,14 @@ import {
   PRACTICAL_LAW_TIPS,
   PERF_REVIEW_ITEMS,
   MANUAL_CHECKLIST_ITEMS,
+  FIELD_SAFETY_CHECKLIST,
+  VENDOR_REPORT_AUDIT_ITEMS,
+  FIELD_QUICK_CRITERIA_ROWS,
   getEquipmentStatutoryTip,
+  evaluateEquipmentAging,
+  calcVBeltDeflection,
+  calcPumpHeadAndInverter,
+  interpolateWaterSaturation,
   runSiteComplianceAudit,
   renderPerformanceSampleTableHtml,
   computePerformanceSamplePlan
@@ -71,6 +78,8 @@ let buildingCtrl = null;
 let regSpecEditor = null;
 let currentTipIndex = 0;
 let activeLawTab = 'audit';
+let lawTipCategory = 'all';
+let lawTipQuery = '';
 let pendingDeleteSiteId = null;
 let bulkMode = false;
 let bulkSelectedIds = new Set();
@@ -413,11 +422,13 @@ function renderRegisterCategoryTip(catCode) {
   const tip = getEquipmentStatutoryTip(catCode);
   box.innerHTML = `
     <div class="inline-law-tip-head">
-      <span class="badge badge-primary">실무 법령 TIP</span>
+      <span class="badge badge-primary">실무 · 법령 TIP</span>
       <strong>${escapeHtml(tip.title)}</strong>
       <span class="inline-law-tip-basis">${escapeHtml(tip.basis)}</span>
     </div>
     <div class="inline-law-tip-body">${escapeHtml(tip.text)}</div>
+    ${tip.fieldCriteria ? `<div class="inline-law-tip-sub"><strong>현장 기준치:</strong> ${escapeHtml(tip.fieldCriteria)}</div>` : ''}
+    ${tip.otherLaw ? `<div class="inline-law-tip-sub"><strong>타 법령 연계:</strong> ${escapeHtml(tip.otherLaw)}</div>` : ''}
   `;
 }
 
@@ -434,10 +445,13 @@ function renderDashboardLawTip() {
   if (db.equipments.length > 0 && missingHalf > 0) {
     alerts.push(`<span class="badge badge-gray">이번 반기 미점검 ${missingHalf}대</span>`);
   }
+  if (audit.agingSummary && audit.agingSummary.overdueCount > 0) {
+    alerts.push(`<span class="badge badge-danger">내구연한 도래 ${audit.agingSummary.overdueCount}대</span>`);
+  }
   bar.innerHTML = `
     <div class="law-tip-main">
       <div class="law-tip-top">
-        <span class="badge badge-${tip.tone || 'primary'}">법령 TIP · ${escapeHtml(tip.tag)}</span>
+        <span class="badge badge-${tip.tone || 'primary'}">실무 TIP · ${escapeHtml(tip.tag)}</span>
         <strong class="law-tip-title">${escapeHtml(tip.title)}</strong>
         ${alerts.join('')}
       </div>
@@ -445,6 +459,7 @@ function renderDashboardLawTip() {
     </div>
     <div class="law-tip-actions">
       <button type="button" class="btn btn-secondary btn-xs" id="btnNextLawTip">다른 TIP (${(currentTipIndex % PRACTICAL_LAW_TIPS.length) + 1}/${PRACTICAL_LAW_TIPS.length})</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="btnOpenFieldCalcFromBar">현장 기준·계산기</button>
       <button type="button" class="btn btn-soft btn-xs" id="btnOpenLawFromBar">우리 현장 법령 진단</button>
     </div>
   `;
@@ -452,6 +467,7 @@ function renderDashboardLawTip() {
     currentTipIndex = (currentTipIndex + 1) % PRACTICAL_LAW_TIPS.length;
     renderDashboardLawTip();
   });
+  document.getElementById('btnOpenFieldCalcFromBar').addEventListener('click', () => openLawGuideModal('field'));
   document.getElementById('btnOpenLawFromBar').addEventListener('click', () => openLawGuideModal('audit'));
 }
 
@@ -475,10 +491,40 @@ function renderLawGuideModalBody() {
   if (activeLawTab === 'audit') {
     const audit = runSiteComplianceAudit(db, computeSiteRollup);
     const manualChecks = (db.manualChecks && typeof db.manualChecks === 'object') ? db.manualChecks : {};
+    const safetyChecks = (db.safetyChecks && typeof db.safetyChecks === 'object') ? db.safetyChecks : {};
+    const mc = audit.manualCompliance;
+    const ag = audit.agingSummary;
+    const sf = audit.safetySummary;
+
+    const agingListHtml = (ag && ag.items && ag.items.length) ? `
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>설비 내구연한(내용연수) 노후도 진단</span>
+          <span class="badge ${ag.overdueCount > 0 ? 'badge-danger' : 'badge-warn'}">도래 ${ag.overdueCount}대 · 교체검토 ${ag.reviewCount}대</span>
+        </h3>
+        <p class="backup-group-desc">제조년월(미입력 시 건물 사용승인일)과 조달청·서울형 표준 내용연수를 비교해 교체·보수 검토 대상 설비를 추출했습니다.</p>
+        <div style="display:flex;flex-direction:column;gap:6px;max-height:190px;overflow-y:auto;">
+          ${ag.items.map(it => `
+            <div class="law-audit-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 10px;">
+              <div>
+                <span class="equip-code" style="font-size:11px;">${escapeHtml(it.id)}</span>
+                <strong style="font-size:12.5px;margin-left:5px;">${escapeHtml(it.name)}</strong>
+                <span style="font-size:11.5px;color:var(--text-muted);margin-left:5px;">(${escapeHtml(it.basisSource)})</span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;">
+                <span class="badge ${it.badgeClass}">${escapeHtml(it.label)}</span>
+                <button type="button" class="btn btn-secondary btn-xs" data-jump-aging-eq="${escapeHtml(it.id)}">상세</button>
+              </div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    ` : '';
+
     body.innerHTML = `
       <div class="backup-group">
         <h3 class="backup-group-title">
-          <span>[${escapeHtml(db.name)}] 법령 준수 자가 진단</span>
+          <span>[${escapeHtml(db.name)}] 현행 법령 준수 자가 진단</span>
           <span class="badge ${audit.appointment.perfTone}">${escapeHtml(audit.appointment.perfStatus)}</span>
         </h3>
         <div style="display:flex;flex-direction:column;gap:8px;">
@@ -494,21 +540,49 @@ function renderLawGuideModalBody() {
         </div>
       </div>
 
+      ${agingListHtml}
+
       <div class="backup-group">
         <h3 class="backup-group-title">
-          <span>유지관리지침서 6종 비치 체크 (고시 제6조)</span>
-          <span class="badge ${audit.manualDoneCount === MANUAL_CHECKLIST_ITEMS.length ? 'badge-ok' : 'badge-warn'}">${audit.manualDoneCount}/${MANUAL_CHECKLIST_ITEMS.length}</span>
+          <span>유지관리지침서 구비 체크 (고시 제6조${mc.isExistingExempt ? ' · 부칙 제2조 특례' : ''})</span>
+          <span class="badge ${mc.isCompliant ? 'badge-ok' : 'badge-warn'}">${mc.isExistingExempt ? `필수 ${mc.requiredDone}/${mc.requiredCount} · 전체 ${mc.checkedTotal}/${mc.totalCount}` : `${mc.checkedTotal}/${mc.totalCount}`}</span>
         </h3>
+        ${mc.isExistingExempt ? `<div class="drive-status-box ok" style="font-size:12px;"><strong>기존건축물 특례 적용(2021.08.09 이전 완공):</strong> 준공도면·운용매뉴얼 2종만 필수이며, 나머지 4종(사용전/성능/안전/사용적합 확인서)과 시방서·계산서는 구비한 것으로 간주됩니다.</div>` : ''}
         <div style="display:flex;flex-direction:column;gap:6px;">
           ${MANUAL_CHECKLIST_ITEMS.map(item => `
-            <label class="check-row" style="padding:7px 10px;">
-              <input type="checkbox" data-modal-manual-chk="${escapeHtml(item.id)}" ${manualChecks[item.id] ? 'checked' : ''}>
-              <span style="font-size:12.5px;">${escapeHtml(item.label)}</span>
+            <label class="check-row" style="padding:7px 10px;align-items:flex-start;">
+              <input type="checkbox" data-modal-manual-chk="${escapeHtml(item.id)}" ${manualChecks[item.id] ? 'checked' : ''} style="margin-top:2px;">
+              <span style="font-size:12.5px;line-height:1.45;">
+                ${escapeHtml(item.label)}
+                ${mc.isExistingExempt ? (item.requiredForExisting ? ' <span class="badge badge-primary" style="font-size:10px;">기존 필수</span>' : ' <span class="badge badge-ok" style="font-size:10px;">특례 간주</span>') : ''}
+              </span>
+            </label>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>현장 작업안전 6대 체크리스트 (고시 제8조 안전조치 방안)</span>
+          <span class="badge ${sf.doneCount === sf.totalCount ? 'badge-ok' : 'badge-gray'}">${sf.doneCount}/${sf.totalCount} 확인</span>
+        </h3>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${FIELD_SAFETY_CHECKLIST.map(item => `
+            <label class="check-row" style="padding:7px 10px;align-items:flex-start;">
+              <input type="checkbox" data-modal-safety-chk="${escapeHtml(item.id)}" ${safetyChecks[item.id] ? 'checked' : ''} style="margin-top:2px;">
+              <span style="font-size:12.5px;line-height:1.45;">${escapeHtml(item.label)}</span>
             </label>
           `).join('')}
         </div>
       </div>
     `;
+    body.querySelectorAll('[data-jump-aging-eq]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        selectedId = btn.dataset.jumpAgingEq;
+        closeLawGuideModal();
+        switchView('detail');
+      });
+    });
     body.querySelectorAll('[data-modal-manual-chk]').forEach(chk => {
       chk.addEventListener('change', async () => {
         if (!db.manualChecks || typeof db.manualChecks !== 'object') db.manualChecks = {};
@@ -518,23 +592,49 @@ function renderLawGuideModalBody() {
         if (activeView === 'building' && buildingCtrl) buildingCtrl.render();
       });
     });
+    body.querySelectorAll('[data-modal-safety-chk]').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        if (!db.safetyChecks || typeof db.safetyChecks !== 'object') db.safetyChecks = {};
+        db.safetyChecks[chk.dataset.modalSafetyChk] = chk.checked;
+        await persistDB();
+        renderLawGuideModalBody();
+      });
+    });
     return;
   }
 
   if (activeLawTab === 'sample') {
+    const vendorChecks = (db.vendorAuditChecks && typeof db.vendorAuditChecks === 'object') ? db.vendorAuditChecks : {};
+    const vDone = VENDOR_REPORT_AUDIT_ITEMS.filter(it => Boolean(vendorChecks[it.id])).length;
     body.innerHTML = `
       <div class="backup-group">
         <h3 class="backup-group-title">
-          <span>[별표 2] 우리 현장 성능점검 수량산출 자동계산</span>
+          <span>[별표 2] 외주 성능점검 발주·검수용 수량산출 자동계산</span>
           <span class="badge badge-primary">기계설비 유지관리기준 제7조제2항</span>
         </h3>
-        <p class="backup-group-desc">성능점검계획서 작성 및 성능점검업자 견적·보고서 검수 시 아래 법정 수량산출 기준과 대조하세요.</p>
+        <p class="backup-group-desc">성능점검표 작성 기능은 제외되어 있으며, 유지관리자(관리주체)가 외주 성능점검 발주 견적과 납품 보고서의 수량을 검증할 때 활용하는 실무 참고표입니다.</p>
         ${renderPerformanceSampleTableHtml(db.equipments)}
       </div>
 
       <div class="backup-group">
         <h3 class="backup-group-title">
-          <span>[별표 3] 기계설비 성능점검 시 필수 검토사항</span>
+          <span>관리주체(유지관리자)용 외주 성능점검 보고서 검수 10대 체크리스트</span>
+          <span class="badge ${vDone === VENDOR_REPORT_AUDIT_ITEMS.length ? 'badge-ok' : 'badge-warn'}">${vDone}/${VENDOR_REPORT_AUDIT_ITEMS.length} 검수</span>
+        </h3>
+        <p class="backup-group-desc">외주 성능점검업체의 결과보고서를 납품받아 결재·MIS 제출하기 전, 부실 보고서 여부를 확인하는 체크리스트입니다. (자동 저장)</p>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${VENDOR_REPORT_AUDIT_ITEMS.map(item => `
+            <label class="check-row" style="padding:7px 10px;align-items:flex-start;">
+              <input type="checkbox" data-modal-vendor-chk="${escapeHtml(item.id)}" ${vendorChecks[item.id] ? 'checked' : ''} style="margin-top:2px;">
+              <span style="font-size:12.5px;line-height:1.45;">${escapeHtml(item.label)}</span>
+            </label>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>[별표 3] 성능점검 결과보고서 필수 검토사항</span>
           <span class="badge badge-gray">고시 제11조제1항</span>
         </h3>
         <div class="form-grid" style="grid-template-columns:repeat(auto-fit,minmax(200px,1fr));">
@@ -549,6 +649,175 @@ function renderLawGuideModalBody() {
         </div>
       </div>
     `;
+    body.querySelectorAll('[data-modal-vendor-chk]').forEach(chk => {
+      chk.addEventListener('change', async () => {
+        if (!db.vendorAuditChecks || typeof db.vendorAuditChecks !== 'object') db.vendorAuditChecks = {};
+        db.vendorAuditChecks[chk.dataset.modalVendorChk] = chk.checked;
+        await persistDB();
+        renderLawGuideModalBody();
+      });
+    });
+    return;
+  }
+
+  if (activeLawTab === 'field') {
+    body.innerHTML = `
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>유지관리자 현장 실무 계산기 3종</span>
+          <span class="badge badge-primary">푸른기술 기술교육 교재 공식</span>
+        </h3>
+        <div class="field-calc-grid">
+          <div class="field-calc-card">
+            <strong style="font-size:13px;">1. 송풍기 V벨트 적정 처짐량</strong>
+            <div class="field-hint" style="margin:2px 0 6px;">공식: δ = 0.016 × C (축간거리 mm)</div>
+            <div class="field">
+              <label for="calcBeltC">풀리 축간거리 C (mm)</label>
+              <input id="calcBeltC" class="input" type="number" min="10" step="10" value="500">
+            </div>
+            <div id="calcBeltOut" class="field-calc-out"></div>
+          </div>
+
+          <div class="field-calc-card">
+            <strong style="font-size:13px;">2. 펌프 운전양정 · 인버터 절감률</strong>
+            <div class="field-hint" style="margin:2px 0 6px;">양정=(토출-흡입)×98m · 동력∝(Hz/60)³</div>
+            <div class="form-grid" style="gap:6px;">
+              <div class="field">
+                <label for="calcPumpDis">토출압 (MPa)</label>
+                <input id="calcPumpDis" class="input" type="number" step="0.01" value="0.75">
+              </div>
+              <div class="field">
+                <label for="calcPumpSuc">흡입압 (MPa)</label>
+                <input id="calcPumpSuc" class="input" type="number" step="0.01" value="0.45">
+              </div>
+              <div class="field">
+                <label for="calcPumpHz">인버터 (Hz)</label>
+                <input id="calcPumpHz" class="input" type="number" min="10" max="60" step="1" value="45">
+              </div>
+              <div class="field">
+                <label for="calcPumpKw">정격 kW (선택)</label>
+                <input id="calcPumpKw" class="input" type="number" min="0" step="0.5" value="15">
+              </div>
+            </div>
+            <div id="calcPumpOut" class="field-calc-out"></div>
+          </div>
+
+          <div class="field-calc-card">
+            <strong style="font-size:13px;">3. 흡수식·진공보일러 포화증기압 판정</strong>
+            <div class="field-hint" style="margin:2px 0 6px;">냉매(물) 온도 대비 마노미터 불응축가스 판정</div>
+            <div class="form-grid" style="gap:6px;">
+              <div class="field">
+                <label for="calcSatTemp">본체 냉매온도 (0~100℃)</label>
+                <input id="calcSatTemp" class="input" type="number" min="0" max="100" step="1" value="20">
+              </div>
+              <div class="field">
+                <label for="calcSatMeas">실측 마노미터 (mmHg)</label>
+                <input id="calcSatMeas" class="input" type="number" min="0" max="760" step="0.5" value="22">
+              </div>
+            </div>
+            <div id="calcSatOut" class="field-calc-out"></div>
+          </div>
+        </div>
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>현장 정량 점검기준 · 허용치 빠른 참조표</span>
+          <span class="badge badge-ok">KS · KCS · 푸른기술 · 서울형</span>
+        </h3>
+        <div style="overflow-x:auto;">
+          <table class="form-tbl">
+            <thead>
+              <tr><th style="width:24%;">설비 / 항목</th><th>현장 실무 정상 기준치 · 판정 기준</th><th style="width:22%;">근거 기준</th></tr>
+            </thead>
+            <tbody>
+              ${FIELD_QUICK_CRITERIA_ROWS.map(r => `
+                <tr>
+                  <td><strong>${escapeHtml(r.equip)}</strong></td>
+                  <td style="line-height:1.48;">${escapeHtml(r.criterion)}</td>
+                  <td style="font-size:11.5px;color:var(--text-sub);">${escapeHtml(r.source)}</td>
+                </tr>
+              `).join('')}
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>유지관리자 필수 공식 참고 사이트</span>
+          <span class="badge badge-gray">무료 공식 조회</span>
+        </h3>
+        <div style="display:flex;flex-direction:column;gap:6px;">
+          ${LAW_VERIFIED_META.practitionerLinks.map(lk => `
+            <div class="law-audit-row" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 11px;">
+              <div>
+                <strong style="font-size:12.5px;">${escapeHtml(lk.name)}</strong>
+                <div style="font-size:11.5px;color:var(--text-sub);">${escapeHtml(lk.desc)}</div>
+              </div>
+              <a class="btn btn-secondary btn-xs" href="${lk.url}" target="_blank" rel="noopener">열기 ↗</a>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    const updateBelt = () => {
+      const res = calcVBeltDeflection(document.getElementById('calcBeltC')?.value);
+      const out = document.getElementById('calcBeltOut');
+      if (!out) return;
+      out.innerHTML = res
+        ? `적정 벨트 처짐 깊이: <strong>${res.deltaMm} mm</strong> (신품 교체 2~3주 후 재점검)`
+        : '축간거리(mm)를 입력하세요.';
+    };
+    const updatePump = () => {
+      const res = calcPumpHeadAndInverter({
+        dischargeMpa: document.getElementById('calcPumpDis')?.value,
+        suctionMpa: document.getElementById('calcPumpSuc')?.value,
+        freqHz: document.getElementById('calcPumpHz')?.value,
+        ratedKw: document.getElementById('calcPumpKw')?.value
+      });
+      const out = document.getElementById('calcPumpOut');
+      if (!out) return;
+      const lines = [];
+      if (res.headM !== null) lines.push(`운전양정: <strong>${res.headM} m</strong> (차압 ${res.diffMpa} MPa)`);
+      if (res.powerRatioPct !== null) {
+        lines.push(`이론 동력비: <strong>${res.powerRatioPct}%</strong> (절감 약 ${res.savePct}%${res.estKw !== null ? ` · 약 ${res.estKw} kW` : ''})`);
+      }
+      out.innerHTML = lines.join('<br>') || '수치를 입력하세요.';
+    };
+    const updateSat = () => {
+      const tVal = document.getElementById('calcSatTemp')?.value;
+      const mVal = parseFloat(document.getElementById('calcSatMeas')?.value);
+      const sat = interpolateWaterSaturation(tVal);
+      const out = document.getElementById('calcSatOut');
+      if (!out) return;
+      if (!sat) {
+        out.innerHTML = '온도를 0~100℃ 범위로 입력하세요.';
+        return;
+      }
+      let verdict = '';
+      if (sat.tempC > 40) {
+        verdict = `<span style="color:#be123c;font-weight:700;">주의: 40℃ 초과 고온 시 흡수식 마노미터 절대 개방 금지! (진공보일러 기준 참고)</span>`;
+      } else if (Number.isFinite(mVal)) {
+        const diff = Math.round((mVal - sat.absMmHg) * 10) / 10;
+        verdict = diff > 2
+          ? `<span style="color:#be123c;font-weight:700;">불응축가스 의심 (+${diff} mmHg 초과) → 본체 추기(진공) 작업 필요</span>`
+          : `<span style="color:#047857;font-weight:700;">정상 진공 범위 (이론치 대비 ${diff >= 0 ? '+' : ''}${diff} mmHg)</span>`;
+      }
+      out.innerHTML = `이론 포화증기압: <strong>${sat.absMmHg} mmHg</strong> (${sat.gaugeMmHg} mmHg / ${sat.gaugeKpa} kPa)${verdict ? `<br>${verdict}` : ''}`;
+    };
+
+    document.getElementById('calcBeltC')?.addEventListener('input', updateBelt);
+    ['calcPumpDis', 'calcPumpSuc', 'calcPumpHz', 'calcPumpKw'].forEach(id => {
+      document.getElementById(id)?.addEventListener('input', updatePump);
+    });
+    ['calcSatTemp', 'calcSatMeas'].forEach(id => {
+      document.getElementById(id)?.addEventListener('input', updateSat);
+    });
+    updateBelt();
+    updatePump();
+    updateSat();
     return;
   }
 
@@ -572,7 +841,26 @@ function renderLawGuideModalBody() {
             </tbody>
           </table>
         </div>
-        <div class="field-hint">※ 동일·연접 대지 동일 관리주체는 합산 연면적/세대수 적용(비고 2). 선임·해임·변경 시 <strong>30일 이내 지자체 신고</strong> 필수.</div>
+        <div class="field-hint">※ 동일·연접 대지 동일 관리주체는 합산 연면적/세대수 적용(비고 2). 선임·해임·변경 시 <strong>30일 이내 지자체 신고</strong> 필수. 기존 건축물 임시유지관리자 유예 기한 <strong>2027.04.17</strong>까지(퇴직·이직 시 즉시 소멸).</div>
+      </div>
+
+      <div class="backup-group">
+        <h3 class="backup-group-title">
+          <span>2026.12.17 개정 전산제출(MIS) · 개선명령 행정기한</span>
+          <span class="badge badge-warn">2차 현행 법령 반영</span>
+        </h3>
+        <div style="overflow-x:auto;">
+          <table class="form-tbl">
+            <thead><tr><th>구분</th><th style="width:125px;">법정 기한</th><th>실무 처리 내용</th></tr></thead>
+            <tbody>
+              <tr><td><strong>유지관리 · 성능점검 기록 보존</strong></td><td class="c"><strong>10년 보존</strong></td><td>반기별 유지관리 점검표([별지 제2호])와 성능점검 기록 모두 10년간 보존</td></tr>
+              <tr><td><strong>성능점검 결과 전산 제출</strong></td><td class="c"><strong>완료 후 30일</strong></td><td>기계설비산업 정보체계(MIS)를 통해 관할 지자체에 전자 제출</td></tr>
+              <tr><td><strong>유지관리기록 요청 시 제출</strong></td><td class="c"><strong>15일 이내</strong></td><td>지자체 제출 요청 시 15일 이내 범위에서 지정기한까지 MIS 제출</td></tr>
+              <tr><td><strong>개선명령 → 개선계획 제출</strong></td><td class="c"><strong>명령일 60일</strong></td><td>성능점검 부적합 개선명령 수신 시 60일 이내 개선계획 수립·제출</td></tr>
+              <tr><td><strong>개선명령 이행결과 보고</strong></td><td class="c"><strong>만료 후 15일</strong></td><td>증빙자료(사진 등) 첨부 보고 → 지자체 접수 후 <strong>14일 이내</strong> 확인·통보</td></tr>
+            </tbody>
+          </table>
+        </div>
       </div>
 
       <div class="backup-group">
@@ -584,13 +872,13 @@ function renderLawGuideModalBody() {
           <table class="form-tbl">
             <thead><tr><th>과정</th><th>대상자</th><th>이수 기한 · 특례</th></tr></thead>
             <tbody>
-              <tr><td class="c"><strong>신규교육</strong></td><td>최초 선임 기계설비유지관리자</td><td>선임된 날부터 <strong>6개월 이내</strong></td></tr>
+              <tr><td class="c"><strong>신규교육</strong></td><td>최초 선임 기계설비유지관리자</td><td>선임된 날부터 <strong>6개월 이내 (최초 1회)</strong></td></tr>
               <tr><td class="c"><strong>보수교육</strong></td><td>신규교육 이수 후 선임 근무자</td><td>최근 교육 이수일부터 <strong>3년 기준 3개월 이내</strong></td></tr>
               <tr><td class="c"><strong>등급조정교육</strong></td><td>등급 조정 신청 유지관리자 (2026 신설)</td><td>신청 시 이수 → <strong>해당 연도 보수교육 대체 인정</strong></td></tr>
             </tbody>
           </table>
         </div>
-        <div class="field-hint">※ 정당한 사유 없이 <strong>2회 이상 미이수</strong> 시 관리주체는 해당 유지관리자를 해임해야 합니다(영 제15조제1항).</div>
+        <div class="field-hint">※ 정당한 사유 없이 <strong>2회 이상 미이수</strong> 시 관리주체는 해당 유지관리자를 해임해야 합니다(영 제15조제1항). 초고층재난관리법 총괄재난관리자는 겸직 불가(법제처 26-0646).</div>
       </div>
 
       <div class="backup-group">
@@ -602,7 +890,7 @@ function renderLawGuideModalBody() {
           <table class="form-tbl">
             <thead><tr><th>위반 내용</th><th>1차</th><th>2차</th><th>3차 이상</th></tr></thead>
             <tbody>
-              <tr><td>관리기록·성능점검기록 미작성/거짓작성 · 10년 미보존 · 유지관리자 미선임</td><td class="c">300만</td><td class="c">400만</td><td class="c">500만</td></tr>
+              <tr><td>유지관리·성능점검 기록 미작성/거짓작성 · 10년 미보존 · 유지관리자 미선임</td><td class="c">300만</td><td class="c">400만</td><td class="c">500만</td></tr>
               <tr><td>개선명령 이행결과 미보고·거짓보고 (2026.12.17 신설)</td><td class="c" colspan="3">500만원 이하 과태료 (개선명령 미이행 시 <strong>1년↓ 징역 / 1천만원↓ 벌금</strong>)</td></tr>
               <tr><td>유지관리자 선임·해임·변경 신고 지연 (30일 초과)</td><td class="c" colspan="3">1개월 미만 30만 / 1~3개월 50만 / 3개월↑ 70만 / 거짓 100만</td></tr>
               <tr><td>유지관리교육 미이수 / 미이수자 미해임 / 점검기록 미제출</td><td class="c">50만</td><td class="c">70만</td><td class="c">100만</td></tr>
@@ -614,10 +902,33 @@ function renderLawGuideModalBody() {
     return;
   }
 
-  // Tab 4: Practical TIPs + Official law.go.kr links
+  // Tab 5: Practical TIPs (Category Filter + Search + Official law.go.kr links)
+  const catDefs = [
+    { id: 'all', label: `전체 (${PRACTICAL_LAW_TIPS.length})` },
+    { id: 'law', label: '법령·개정' },
+    { id: 'field', label: '현장점검·고장예방' },
+    { id: 'energy', label: '운전·에너지절감' },
+    { id: 'audit', label: '외주검수·기록' }
+  ];
+  const q = lawTipQuery.trim().toLowerCase();
+  const filteredTips = PRACTICAL_LAW_TIPS.filter(t => {
+    if (lawTipCategory !== 'all' && t.category !== lawTipCategory) return false;
+    if (q) {
+      const hay = `${t.tag} ${t.title} ${t.body} ${t.basis}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
   body.innerHTML = `
+    <div class="tip-filter-bar">
+      <div class="tip-filter-chips">
+        ${catDefs.map(c => `<button type="button" class="btn btn-xs ${lawTipCategory === c.id ? 'btn-primary' : 'btn-secondary'}" data-tip-cat="${c.id}">${escapeHtml(c.label)}</button>`).join('')}
+      </div>
+      <input type="search" id="lawTipSearchInp" class="input" style="max-width:240px;height:32px;font-size:12.5px;" value="${escapeHtml(lawTipQuery)}" placeholder="TIP 검색 (예: 진공, 팽창, MIS, 벨트)">
+    </div>
     <div style="display:flex;flex-direction:column;gap:8px;">
-      ${PRACTICAL_LAW_TIPS.map(t => `
+      ${filteredTips.length ? filteredTips.map(t => `
         <div class="law-audit-row">
           <div style="display:flex;align-items:center;gap:7px;flex-wrap:wrap;margin-bottom:4px;">
             <span class="badge badge-${t.tone || 'primary'}">${escapeHtml(t.tag)}</span>
@@ -626,10 +937,10 @@ function renderLawGuideModalBody() {
           <div style="font-size:12.5px;color:var(--text-sub);line-height:1.55;">${escapeHtml(t.body)}</div>
           <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">근거: ${escapeHtml(t.basis)}</div>
         </div>
-      `).join('')}
+      `).join('') : '<div class="empty-state" style="padding:20px;">검색 조건에 맞는 실무 TIP이 없습니다.</div>'}
     </div>
     <div class="backup-group" style="margin-top:4px;">
-      <h3 class="backup-group-title">국가법령정보센터 공식 원문 바로가기 (${escapeHtml(LAW_VERIFIED_META.verifiedDate)} 검증)</h3>
+      <h3 class="backup-group-title">국가법령정보센터 공식 원문 바로가기 (${escapeHtml(LAW_VERIFIED_META.verifiedDate)} 2차 검증)</h3>
       <div class="backup-actions">
         <a class="btn btn-secondary btn-xs" href="${LAW_VERIFIED_META.links.act}" target="_blank" rel="noopener">${escapeHtml(LAW_VERIFIED_META.act)}</a>
         <a class="btn btn-secondary btn-xs" href="${LAW_VERIFIED_META.links.decree}" target="_blank" rel="noopener">${escapeHtml(LAW_VERIFIED_META.decree)}</a>
@@ -638,6 +949,26 @@ function renderLawGuideModalBody() {
       </div>
     </div>
   `;
+
+  body.querySelectorAll('[data-tip-cat]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      lawTipCategory = btn.dataset.tipCat;
+      renderLawGuideModalBody();
+    });
+  });
+  const searchEl = document.getElementById('lawTipSearchInp');
+  if (searchEl) {
+    searchEl.addEventListener('input', () => {
+      lawTipQuery = searchEl.value;
+      const pos = searchEl.selectionStart;
+      renderLawGuideModalBody();
+      const refocused = document.getElementById('lawTipSearchInp');
+      if (refocused) {
+        refocused.focus();
+        try { refocused.setSelectionRange(pos, pos); } catch (_) {}
+      }
+    });
+  }
 }
 
 function buildCategoryOptionsHtml(selectedCode = '') {
@@ -898,6 +1229,11 @@ function renderEquipCardHtml(e) {
   const totalPhotos = (e.photoDataUrl ? 1 : 0) + (Array.isArray(e.photos) ? e.photos.length : 0);
   if (totalPhotos > 0) badges.push(`<span class="badge badge-gray">사진 ${totalPhotos}장</span>`);
   if (Number(e.qty) > 1) badges.push(`<span class="badge badge-ok">${escapeHtml(e.qty)}대 (통합)</span>`);
+  const eqBld = (db.buildings || []).find(b => b.name === (e.building || '본관'));
+  const aging = evaluateEquipmentAging(e, eqBld && eqBld.approvalDate);
+  if (aging.status === 'overdue') {
+    badges.push(`<span class="badge badge-danger">내구연한 도래 (${aging.elapsedYears}년)</span>`);
+  }
 
   const isBulkSelected = bulkMode && bulkSelectedIds.has(e.id);
   return `
@@ -1633,6 +1969,8 @@ function renderDetail() {
   const partOptions = (eq.parts || []).map(p => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)} 교체일 갱신 (+${p.cycleMonths}개월)</option>`).join('');
   const cycleMonths = CYCLE_MONTHS[eq.cycle] || 6;
   const eqLawTip = getEquipmentStatutoryTip(eq.cat);
+  const eqBldObj = (db.buildings || []).find(b => b.name === (eq.building || '본관'));
+  const eqAging = evaluateEquipmentAging(eq, eqBldObj && eqBldObj.approvalDate);
 
   container.innerHTML = `
     <div class="detail-hero">
@@ -1641,6 +1979,7 @@ function renderDetail() {
           <span class="equip-code">${escapeHtml(eq.id)}</span>
           <span class="badge ${eq.perfTarget === '대상' ? 'badge-primary' : 'badge-gray'}">성능점검 ${escapeHtml(eq.perfTarget)}</span>
           <span class="badge ${checkDays !== null && checkDays <= 7 ? (checkDays < 0 ? 'badge-danger' : 'badge-warn') : 'badge-ok'}">다음 점검 ${formatDday(checkDays)}</span>
+          <span class="badge ${eqAging.badgeClass}" title="${escapeHtml(eqAging.basisSource ? `기준: ${eqAging.basisSource}` : '제조년월 입력 시 자동 계산')}">${escapeHtml(eqAging.label)}</span>
         </div>
         <h1 class="page-title">${escapeHtml(eq.name)}</h1>
         <p class="page-desc">${escapeHtml(eq.building)} · ${escapeHtml(eq.floor)} · ${escapeHtml(eq.location)} · ${escapeHtml(CAT_LABEL[eq.cat] || eq.cat)}</p>
@@ -1655,12 +1994,20 @@ function renderDetail() {
 
     <div class="inline-law-tip detail-law-tip">
       <div class="inline-law-tip-head">
-        <span class="badge badge-primary">법령 실무 TIP</span>
+        <span class="badge badge-primary">유지관리 실무 · 법령 TIP</span>
         <strong>${escapeHtml(eqLawTip.title)}</strong>
         <span class="inline-law-tip-basis">${escapeHtml(eqLawTip.basis)}</span>
-        <button type="button" class="btn btn-secondary btn-xs" id="btnDetailOpenLawModal" style="margin-left:auto;">별표 2 수량산출 · 법령 보기</button>
+        <div style="margin-left:auto;display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary btn-xs" id="btnDetailOpenFieldCalc">현장 기준·계산기</button>
+          <button type="button" class="btn btn-secondary btn-xs" id="btnDetailOpenLawModal">별표 2 수량·검수</button>
+        </div>
       </div>
       <div class="inline-law-tip-body">${escapeHtml(eqLawTip.text)}</div>
+      <div class="inline-law-tip-grid">
+        ${eqLawTip.fieldCriteria ? `<div class="inline-law-tip-sub"><strong>정량 점검기준:</strong> ${escapeHtml(eqLawTip.fieldCriteria)}</div>` : ''}
+        ${eqLawTip.actionTip ? `<div class="inline-law-tip-sub"><strong>현장 조치요령:</strong> ${escapeHtml(eqLawTip.actionTip)}</div>` : ''}
+        ${eqLawTip.otherLaw ? `<div class="inline-law-tip-sub"><strong>타 법령 연계:</strong> ${escapeHtml(eqLawTip.otherLaw)}</div>` : ''}
+      </div>
     </div>
 
     <div class="two-col">
@@ -1856,6 +2203,8 @@ function renderDetail() {
     switchView('report');
   });
   document.getElementById('btnShowEquipQr').addEventListener('click', () => openQrLabelModal(eq));
+  const detailFieldBtn = document.getElementById('btnDetailOpenFieldCalc');
+  if (detailFieldBtn) detailFieldBtn.addEventListener('click', () => openLawGuideModal('field'));
   const detailLawBtn = document.getElementById('btnDetailOpenLawModal');
   if (detailLawBtn) detailLawBtn.addEventListener('click', () => openLawGuideModal('sample'));
 
@@ -2678,10 +3027,15 @@ function renderReport() {
     sampleBody.innerHTML = `
       ${renderPerformanceSampleTableHtml(reportDb.equipments)}
       <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--border);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-        <span style="font-size:12px;color:var(--text-sub);"><strong>기록 보존 TIP:</strong> 별지 제1·2호 유지관리 기록과 성능점검 기록은 <strong>10년 보존</strong> 의무(시행령 제14조제2항)가 있습니다.</span>
-        <button type="button" class="btn btn-soft btn-xs" id="btnOpenLawFromReport">전체 법령 가이드 · 과태료 기준 보기</button>
+        <span style="font-size:12px;color:var(--text-sub);"><strong>유지관리자 전용 서식 안내:</strong> 본 앱은 별지 제1호(현황표)·제2호(유지관리 점검표) 작성 및 10년 보존 관리에 집중하며(성능점검표 작성 기능 제외), 외주 보고서 검수는 아래 체크리스트를 활용하세요.</span>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button type="button" class="btn btn-secondary btn-xs" id="btnOpenVendorAuditFromReport">외주 보고서 검수 10대 체크</button>
+          <button type="button" class="btn btn-soft btn-xs" id="btnOpenLawFromReport">전체 법령·과태료 보기</button>
+        </div>
       </div>
     `;
+    const repVendorBtn = document.getElementById('btnOpenVendorAuditFromReport');
+    if (repVendorBtn) repVendorBtn.addEventListener('click', () => openLawGuideModal('sample'));
     const repLawBtn = document.getElementById('btnOpenLawFromReport');
     if (repLawBtn) repLawBtn.addEventListener('click', () => openLawGuideModal('rules'));
   }
