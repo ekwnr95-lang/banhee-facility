@@ -830,7 +830,7 @@ export class BuildingDrawingController {
       pane.innerHTML = selectorHtml + `
         <div class="empty-state">
           아직 생성된 현황 도면이 없습니다.<br>
-          <strong>[+ 새 빈 도면]</strong>으로 직접 시작하거나, <strong>[2. 도면 일괄 업로드 · AI 분류]</strong> 또는 <strong>[AutoCAD 패키지 가져오기]</strong>로 도면을 불러와 보세요.
+          <strong>[+ 빈 현황 도면]</strong>으로 직접 시작하거나, <strong>[도면 일괄 업로드]</strong> 또는 <strong>[AutoCAD 패키지 가져오기]</strong>로 도면을 불러와 보세요.
         </div>
       `;
       this.bindMapTopBarOnly(pane);

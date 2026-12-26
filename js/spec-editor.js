@@ -762,7 +762,7 @@ export function mountDesignSpecEditor({
         <td class="c f1-form-grp" colspan="2">${escapeHtml(tpl.protectionLabel || '보호 장치')}</td>
         <td class="c f1-form-unit">-</td>
         <td colspan="2" class="f1-form-td">
-          <input type="text" class="f1-tbl-input" data-se-protection="1" value="${escapeHtml(state.protection !== undefined ? state.protection : tpl.protection)}" placeholder="${escapeHtml(tpl.protection)}">
+          <input type="text" class="f1-tbl-input" data-se-protection="1" value="${escapeHtml(state.protection !== undefined ? state.protection : tpl.protection)}" placeholder="${escapeHtml(tpl.protection || '보호 장치 내용 입력 (해당 시)')}">
         </td>
       </tr>
     ` : '';
@@ -818,26 +818,28 @@ export function mountDesignSpecEditor({
 
         <div class="f1-live-table-wrap">
           <table class="f1-live-tbl">
+            <colgroup>
+              <col style="width:11%;">
+              <col style="width:23%;">
+              <col style="width:12%;">
+              <col style="width:27%;">
+              <col style="width:27%;">
+            </colgroup>
             <tbody>
               ${topRowsHtml}
-              ${tpl.simpleTable ? customRowsHtml : ''}
-            </tbody>
-            ${!tpl.simpleTable ? `
-              <thead>
+              ${tpl.simpleTable ? customRowsHtml : `
                 <tr class="f1-live-subhead">
-                  <th colspan="2" style="width:34%;">항 목 (구분 · 세부항목)</th>
-                  <th style="width:12%;">단 위</th>
-                  <th style="width:27%;">설 계 값</th>
-                  <th style="width:27%;">비 고</th>
+                  <th colspan="2">항 목 (구분 · 세부항목)</th>
+                  <th>단 위</th>
+                  <th>설 계 값</th>
+                  <th>비 고</th>
                 </tr>
-              </thead>
-              <tbody>
                 ${defaultRowsHtml}
                 ${customRowsHtml}
                 ${(!visibleDefaultRows.length && !state.customRows.length) ? '<tr><td colspan="5" class="c" style="padding:12px;color:var(--text-muted);">표시할 설계값 항목이 없습니다. [+ 설계값 항목 추가] 또는 [기본항목 복원]을 눌러 주세요.</td></tr>' : ''}
                 ${protRowHtml}
-              </tbody>
-            ` : ''}
+              `}
+            </tbody>
           </table>
         </div>
         <div class="field-hint" style="margin-top:6px;">
@@ -990,12 +992,70 @@ export function mountDesignSpecEditor({
     }
   };
 
+  const remapStateForNewTemplate = (oldCat, newCat) => {
+    const oldTpl = getForm1Template(oldCat);
+    const newTpl = getForm1Template(newCat);
+    if (oldTpl === newTpl) return;
+
+    // 1) 기존 설계값 행을 이전 템플릿 항목명 기준으로 새 템플릿에 안전 재매핑
+    const nextRows = {};
+    const oldSpecRows = oldTpl.specRows || [];
+    Object.entries(state.rows || {}).forEach(([k, entry]) => {
+      const idx = Number(k);
+      const val = entry && String(entry.val || '').trim();
+      const note = entry && String(entry.note || '').trim();
+      if (!val && !note) return;
+      const oldDef = oldSpecRows[idx];
+      if (!oldDef) return;
+      const matchedIdx = matchSpecRowIndex(newTpl, `${oldDef.grp ? oldDef.grp + ' ' : ''}${oldDef.label}`, oldDef.unit);
+      if (matchedIdx >= 0 && !nextRows[matchedIdx]) {
+        nextRows[matchedIdx] = {
+          val: formatSpecValForRow(val, oldDef.unit, newTpl.specRows[matchedIdx] ? newTpl.specRows[matchedIdx].unit : ''),
+          note
+        };
+      } else {
+        const cleanLbl = String(oldDef.label || '').replace(/\s+/g, '');
+        const exists = state.customRows.some(r => String(r.label || '').replace(/\s+/g, '') === cleanLbl);
+        if (!exists && cleanLbl) {
+          state.customRows.push({
+            id: `cr_remap_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 5)}`,
+            grp: oldDef.grp || '이전항목',
+            label: oldDef.label,
+            unit: oldDef.unit || '-',
+            val,
+            note
+          });
+        }
+      }
+    });
+    state.rows = nextRows;
+
+    // 2) 체크박스(checks)는 새 템플릿에 존재하는 키·옵션만 유지
+    const nextChecks = {};
+    (newTpl.topFields || []).forEach(f => {
+      if (!Array.isArray(f.checks)) return;
+      const prev = state.checks && state.checks[f.key];
+      if (Array.isArray(prev)) {
+        const valid = prev.filter(opt => f.checks.includes(opt));
+        if (valid.length) nextChecks[f.key] = valid;
+      }
+    });
+    state.checks = nextChecks;
+
+    // 3) 보호장치가 이전 템플릿 기본값 그대로였으면 새 템플릿 기본값 사용
+    if (state.protection === oldTpl.protection) {
+      delete state.protection;
+    }
+  };
+
   render();
 
   return {
     setCat(newCat) {
       if (!newCat || newCat === activeCat) return;
+      const prevCat = activeCat;
       activeCat = newCat;
+      remapStateForNewTemplate(prevCat, newCat);
       state.hiddenRowIds = [];
       state.hiddenTopKeys = [];
       render();
@@ -1011,7 +1071,9 @@ export function mountDesignSpecEditor({
       maxPress, airCtrl, ctrlType, usage, mfgDate, ref, name, note, specValues = [], checks = {}
     }) {
       if (cat && cat !== activeCat) {
+        const prevCat = activeCat;
         activeCat = cat;
+        remapStateForNewTemplate(prevCat, cat);
         state.hiddenRowIds = [];
         state.hiddenTopKeys = [];
       }

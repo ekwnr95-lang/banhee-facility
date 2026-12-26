@@ -21,7 +21,7 @@ import {
   renderInventoryReportHtml, renderChecklistReportHtml, renderQrLabelsSheetHtml, getPeriodKey
 } from './reports.js';
 import { FORM2_TEMPLATES } from './checklist-templates.js';
-import { FORM1_TEMPLATES } from './inventory-templates.js';
+import { FORM1_TEMPLATES, getForm1Template } from './inventory-templates.js';
 import { BuildingDrawingController } from './building-drawing.js';
 import { mountDesignSpecEditor, ensureInventorySpec, buildInventorySpecFromValues, countFilledInventorySpec } from './spec-editor.js';
 import {
@@ -1382,8 +1382,8 @@ function renderDashboard() {
     wrap.innerHTML = `
       <div class="empty-state">
         [${escapeHtml(db.name)}] 현장에 등록된 설비가 없습니다.<br>
-        우측 상단의 <strong>+ 명판 스캔·등록</strong>으로 첫 장비를 등록하거나,<br>
-        <strong>건축물 · 도면</strong>에서 도면을 일괄 업로드해 보세요.
+        우측 상단의 <strong>+ 장비 등록</strong>으로 첫 장비를 등록하거나,<br>
+        <strong>건물 · 도면 관리</strong>에서 도면을 일괄 업로드해 보세요.
       </div>`;
     return;
   }
@@ -2473,7 +2473,7 @@ function bindForm1InteractiveEvents(sheet) {
       spec.customRows.push({ id: newId, grp: '', label: '', unit: '', val: '', note: '' });
       await persistDB();
       renderReport();
-      const target = document.querySelector(`[data-f1-custom="${eq.id}"][data-cid="${newId}"][data-field="label"]`);
+      const target = document.querySelector(`[data-f1-custom="${CSS.escape(eq.id)}"][data-cid="${CSS.escape(newId)}"][data-field="label"]`);
       if (target) target.focus();
       showToast('새 설계값 항목을 추가했습니다.');
     });
@@ -2615,10 +2615,15 @@ function bindForm1InteractiveEvents(sheet) {
       spec.date = document.getElementById('repBaseDate').value || dateISO(0);
       spec.inspector = document.getElementById('repInspector').value || '';
       spec.customRows = spec.customRows.filter(r => (r.label || '').trim() || (r.val || '').trim() || (r.note || '').trim());
-      if (spec.top.maker) eq.maker = spec.top.maker;
-      if (spec.top.model) eq.model = spec.top.model;
-      if (spec.top.capacity) eq.capacity = spec.top.capacity;
-      if (spec.top.power) eq.power = spec.top.power;
+      const tpl = getForm1Template(eq.cat);
+      const hiddenTopSet = new Set(spec.hiddenTopKeys || []);
+      (tpl.topFields || []).forEach(f => {
+        if (!f.autoFrom || f.checks || hiddenTopSet.has(f.key)) return;
+        if (!['maker', 'model', 'capacity', 'power'].includes(f.autoFrom)) return;
+        if (spec.top[f.key] !== undefined) {
+          eq[f.autoFrom] = String(spec.top[f.key]).trim();
+        }
+      });
       await persistDB();
       renderReport();
       showToast(`${eq.id} 개별 현황표 제원·설계값이 저장되었습니다.`);

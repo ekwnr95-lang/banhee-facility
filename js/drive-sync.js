@@ -349,7 +349,7 @@ export class DriveSyncManager {
       if (!res.ok) throw new Error(`Drive 다운로드 실패 (${res.status})`);
       const parsed = await res.json();
       const curSite = getActiveSite(this.getDB()) || this.getDB();
-    const sanitized = sanitizeLoadedDB(parsed, curSite && curSite.facilityMeta);
+      const sanitized = sanitizeLoadedDB(parsed, curSite && curSite.facilityMeta);
       if (!sanitized) throw new Error('Drive 파일의 DB 형식이 올바르지 않습니다.');
 
       const remoteStamp = formatStamp(sanitized.updatedAt || found.modifiedTime);

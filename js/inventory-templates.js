@@ -11,7 +11,7 @@ export const FORM1_COVER_LEFT = [
   { group: '열원 및\n냉난방설비', code: 'BOI', label: '보일러' },
   { group: '열원 및\n냉난방설비', code: 'HX', label: '열교환기' },
   { group: '열원 및\n냉난방설비', code: 'EXP', label: '팽창탱크' },
-  { group: '열원 및\n냉난방설비', code: 'HPM', altCodes: ['PMP'], label: '펌프(냉·난방)' }
+  { group: '열원 및\n냉난방설비', code: 'HPM', altCodes: ['PMP', 'DRN'], label: '펌프(냉·난방)' }
 ];
 
 export const FORM1_COVER_RIGHT = [
@@ -21,7 +21,7 @@ export const FORM1_COVER_RIGHT = [
   { group: '공기조화\n설비', code: 'FCU', label: '팬코일유닛' },
   { group: '환기설비', code: 'FAN', label: '환기설비' },
   { group: '환기설비', code: 'FLT', label: '필터' },
-  { group: '급수급탕설비', code: 'TNK', label: '고·저수조' },
+  { group: '급수급탕설비', code: 'TNK', altCodes: ['HWT'], label: '고·저수조' },
   { group: '오수정화 및\n물재이용설비', code: 'SEW', label: '오수정화설비' },
   { group: '오수정화 및\n물재이용설비', code: 'WRS', label: '물 재이용설비' },
   { group: '자동제어설비', code: 'BAS', altCodes: ['BAS_CC'], label: '자동제어 시스템' }
@@ -554,6 +554,15 @@ export const FORM1_TEMPLATES = {
   }
 };
 
+const FALLBACK_FORM1_TITLES = {
+  SAN: '위생기구설비 현황표',
+  VLV: '배관설비 현황표',
+  DCT: '덕트설비 현황표',
+  INS: '보온설비 현황표',
+  NVQ: '방음·방진·내진설비 현황표',
+  ETC: '기타 기계설비 현황표'
+};
+
 export function getForm1Template(catCode) {
   if (FORM1_TEMPLATES[catCode]) return FORM1_TEMPLATES[catCode];
   if (catCode === 'PMP' || catCode === 'DRN') return FORM1_TEMPLATES.HPM;
@@ -562,7 +571,7 @@ export function getForm1Template(catCode) {
   if (catCode === 'REN') return FORM1_TEMPLATES.REN_GEO;
   return {
     pageNo: 0,
-    title: '기계설비 현황표',
+    title: FALLBACK_FORM1_TITLES[catCode] || '기계설비 현황표',
     topFields: [
       { key: 'maker', label: '제조 회사', autoFrom: 'maker' },
       { key: 'model', label: '모델 번호', autoFrom: 'model' },

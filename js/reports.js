@@ -209,7 +209,10 @@ export function renderIndividualInventoryPageHtml({
         : `<input type="text" class="f2-note-input" data-f1-top="${escapeHtml(eq.id)}" data-key="${escapeHtml(f.key)}" value="${escapeHtml(val)}" placeholder="${escapeHtml(f.placeholder || '')}">`;
       return hideBtn ? `<div class="f1-cell-flex">${ctrl}${hideBtn}</div>` : ctrl;
     }
-    return escapeHtml(val || (f.placeholder || ''));
+    if (val) return escapeHtml(val);
+    if (f.multiline && f.placeholder) return `<span style="color:#64748b;font-size:11px;">${escapeHtml(f.placeholder)}</span>`;
+    if (f.placeholder && f.placeholder.includes('/')) return '<span style="color:#64748b;">/</span>';
+    return '';
   };
 
   const visibleTopFields = (tpl.topFields || []).filter(f => !hiddenTopSet.has(f.key));
@@ -218,8 +221,8 @@ export function renderIndividualInventoryPageHtml({
   if (tpl.simpleTable) {
     const topRowsHtml = visibleTopFields.map(f => `
       <tr>
-        <th style="width:28%;">${escapeHtml(f.label)}</th>
-        <td colspan="5">${renderTopFieldCell(f, true)}</td>
+        <th colspan="2">${escapeHtml(f.label)}</th>
+        <td colspan="4">${renderTopFieldCell(f, true)}</td>
       </tr>
     `).join('');
 
@@ -227,10 +230,10 @@ export function renderIndividualInventoryPageHtml({
       if (interactive && eq) {
         return `
           <tr>
-            <th style="width:28%;">
+            <th colspan="2">
               <input type="text" class="f2-note-input" style="font-weight:700;text-align:center;" data-f1-custom="${escapeHtml(eq.id)}" data-cid="${escapeHtml(cr.id)}" data-field="label" value="${escapeHtml(cr.label || '')}" placeholder="추가 항목명">
             </th>
-            <td colspan="5">
+            <td colspan="4">
               <div class="f1-cell-flex">
                 <input type="text" class="f2-note-input" data-f1-custom="${escapeHtml(eq.id)}" data-cid="${escapeHtml(cr.id)}" data-field="val" value="${escapeHtml(cr.val || '')}" placeholder="설계값 / 규격 내용">
                 <input type="text" class="f2-note-input" style="max-width:90px;text-align:center;" data-f1-custom="${escapeHtml(eq.id)}" data-cid="${escapeHtml(cr.id)}" data-field="unit" value="${escapeHtml(cr.unit || '')}" placeholder="단위">
@@ -243,8 +246,8 @@ export function renderIndividualInventoryPageHtml({
       const valText = [cr.val, cr.unit].filter(Boolean).join(' ');
       return `
         <tr>
-          <th style="width:28%;">${escapeHtml(cr.label || '추가 항목')}</th>
-          <td colspan="5">${escapeHtml(valText)}${cr.note ? ` (${escapeHtml(cr.note)})` : ''}</td>
+          <th colspan="2">${escapeHtml(cr.label || '추가 항목')}</th>
+          <td colspan="4">${escapeHtml(valText)}${cr.note ? ` (${escapeHtml(cr.note)})` : ''}</td>
         </tr>
       `;
     }).join('');
@@ -252,16 +255,25 @@ export function renderIndividualInventoryPageHtml({
     return `
       <div class="a4-sheet form2-page" data-f1-page-equip="${eq ? escapeHtml(eq.id) : ''}">
         ${editBar}
+        <div class="form-kicker">■ 기계설비 유지관리기준 [별지 제1호서식]</div>
         <h2 class="form-title" style="margin-bottom:4px;">${escapeHtml(tpl.title)}</h2>
         <div class="f2-pageno">(${pageNum} 쪽)</div>
         <table class="f2-tbl">
+          <colgroup>
+            <col style="width:14%;">
+            <col style="width:19%;">
+            <col style="width:14%;">
+            <col style="width:19%;">
+            <col style="width:14%;">
+            <col style="width:20%;">
+          </colgroup>
           <tr>
-            <th style="width:14%;">점검자</th>
-            <td style="width:19%;">${escapeHtml(dispInspector)}</td>
-            <th style="width:14%;">점검일자</th>
-            <td style="width:19%;">${escapeHtml(dispDate)}</td>
-            <th style="width:14%;">설치위치(No.)</th>
-            <td style="width:20%;">${escapeHtml(dispLocation)}</td>
+            <th>점검자</th>
+            <td>${escapeHtml(dispInspector)}</td>
+            <th>점검일자</th>
+            <td>${escapeHtml(dispDate)}</td>
+            <th>설치위치(No.)</th>
+            <td>${escapeHtml(dispLocation)}</td>
           </tr>
           ${topRowsHtml}
           ${customSimpleRowsHtml}
@@ -274,7 +286,7 @@ export function renderIndividualInventoryPageHtml({
   // 표준 설계값 4열 서식 (항목 | 단위 | 설계값 | 비고)
   const topRowsHtml = visibleTopFields.map(f => `
     <tr>
-      <th colspan="2" style="width:32%;">${escapeHtml(f.label)}</th>
+      <th colspan="2">${escapeHtml(f.label)}</th>
       <td colspan="4">${renderTopFieldCell(f, true)}</td>
     </tr>
   `).join('');
@@ -364,7 +376,7 @@ export function renderIndividualInventoryPageHtml({
       <td class="c">-</td>
       <td colspan="2" style="text-align:center;font-size:11.5px;">
         ${interactive && eq
-          ? `<input type="text" class="f2-note-input" style="text-align:center;" data-f1-protection="${escapeHtml(eq.id)}" value="${escapeHtml(protVal || '')}" placeholder="${escapeHtml(tpl.protection)}">`
+          ? `<input type="text" class="f2-note-input" style="text-align:center;" data-f1-protection="${escapeHtml(eq.id)}" value="${escapeHtml(protVal || '')}" placeholder="${escapeHtml(tpl.protection || '보호 장치 내용 입력 (해당 시)')}">`
           : escapeHtml(protVal || '')}
       </td>
     </tr>
@@ -373,25 +385,41 @@ export function renderIndividualInventoryPageHtml({
   return `
     <div class="a4-sheet form2-page" data-f1-page-equip="${eq ? escapeHtml(eq.id) : ''}">
       ${editBar}
+      <div class="form-kicker">■ 기계설비 유지관리기준 [별지 제1호서식]</div>
       <h2 class="form-title" style="margin-bottom:4px;">${escapeHtml(tpl.title)}</h2>
       <div class="f2-pageno">(${pageNum} 쪽)</div>
-      <table class="f2-tbl">
+      <table class="f2-tbl f2-stack-top">
+        <colgroup>
+          <col style="width:12%;">
+          <col style="width:20%;">
+          <col style="width:12%;">
+          <col style="width:20%;">
+          <col style="width:14%;">
+          <col style="width:22%;">
+        </colgroup>
         <tr>
-          <th style="width:12%;">점검자</th>
-          <td style="width:20%;">${escapeHtml(dispInspector)}</td>
-          <th style="width:12%;">점검일자</th>
-          <td style="width:20%;">${escapeHtml(dispDate)}</td>
-          <th style="width:14%;">설치위치(No.)</th>
-          <td style="width:22%;">${escapeHtml(dispLocation)}</td>
+          <th>점검자</th>
+          <td>${escapeHtml(dispInspector)}</td>
+          <th>점검일자</th>
+          <td>${escapeHtml(dispDate)}</td>
+          <th>설치위치(No.)</th>
+          <td>${escapeHtml(dispLocation)}</td>
         </tr>
         ${topRowsHtml}
       </table>
-      <table class="f2-tbl" style="border-top:0;">
+      <table class="f2-tbl f2-stack-bottom">
+        <colgroup>
+          <col style="width:11%;">
+          <col style="width:21%;">
+          <col style="width:14%;">
+          <col style="width:27%;">
+          <col style="width:27%;">
+        </colgroup>
         <tr class="f2-head-row">
-          <th colspan="2" style="width:32%;">항 목</th>
-          <th style="width:14%;">단 위</th>
-          <th style="width:27%;">설계값</th>
-          <th style="width:27%;">비 고</th>
+          <th colspan="2">항 목</th>
+          <th>단 위</th>
+          <th>설계값</th>
+          <th>비 고</th>
         </tr>
         ${specRowsHtml}
         ${customSpecRowsHtml}
@@ -477,6 +505,23 @@ export function renderInventorySummaryTableHtml({ db, facility, address, inspect
           <th>유지관리자(점검자)</th>
           <td>${escapeHtml(inspector)} (등록 ${db.equipments.length}대 / 성능점검 ${db.equipments.filter(e => e.perfTarget === '대상').length}대)</td>
         </tr>
+      </table>
+      <table class="form-tbl" style="margin-bottom:12px;">
+        <thead>
+          <tr>
+            <th style="width:36px;">No</th>
+            <th>법정 대분류 (별표 1)</th>
+            <th style="width:76px;">대상 여부</th>
+            <th style="width:94px;">등록(수량)</th>
+            <th style="width:66px;">성능점검</th>
+            <th style="width:36px;">No</th>
+            <th>법정 대분류 (별표 1)</th>
+            <th style="width:76px;">대상 여부</th>
+            <th style="width:94px;">등록(수량)</th>
+            <th style="width:66px;">성능점검</th>
+          </tr>
+        </thead>
+        <tbody>${summaryRows.join('')}</tbody>
       </table>
       <table class="form-tbl">
         <thead>
@@ -690,11 +735,9 @@ export function renderIndividualChecklistPageHtml({
 
     const rowsHtml = tpl.rows.map((r, idx) => {
       const itemData = (saved && saved.items && saved.items[idx]) || {};
-      const grpTd = grpSpans[idx] > 0 ? `<td class="c f2-grp" rowspan="${grpSpans[idx]}">${escapeHtml(r.grp)}</td>` : '';
-      const subTd = r.sub
-        ? (subSpans[idx] > 0 ? `<td class="c f2-sub" rowspan="${subSpans[idx]}">${escapeHtml(r.sub)}</td>` : '')
-        : '';
-      const textColspan = r.sub ? '' : 'colspan="2"';
+      const itemCols = r.sub
+        ? `${grpSpans[idx] > 0 ? `<td class="c f2-grp" rowspan="${grpSpans[idx]}">${escapeHtml(r.grp)}</td>` : ''}${subSpans[idx] > 0 ? `<td class="c f2-sub" rowspan="${subSpans[idx]}">${escapeHtml(r.sub)}</td>` : ''}`
+        : (grpSpans[idx] > 0 ? `<td class="c f2-grp" colspan="2" rowspan="${grpSpans[idx]}">${escapeHtml(r.grp)}</td>` : '');
 
       const cycleTds = cycles.map(c => {
         const val = (itemData.cycles && itemData.cycles[c]) || '';
@@ -708,28 +751,50 @@ export function renderIndividualChecklistPageHtml({
         ? `<td><input type="text" class="f2-note-input" data-f2-note="${escapeHtml(eq.id)}" data-idx="${idx}" value="${escapeHtml(noteVal)}" placeholder=""></td>`
         : `<td>${escapeHtml(noteVal)}</td>`;
 
-      return `<tr>${grpTd}${subTd}<td ${textColspan}>${escapeHtml(r.text)}</td>${cycleTds}${noteCell}</tr>`;
+      return `<tr>${itemCols}<td>${escapeHtml(r.text)}</td>${cycleTds}${noteCell}</tr>`;
     }).join('');
 
     return `
       <div class="a4-sheet form2-page" data-f2-page-equip="${eq ? escapeHtml(eq.id) : ''}">
         ${editBar}
+        <div class="form-kicker">■ 기계설비 유지관리기준 [별지 제2호서식]</div>
         <h2 class="form-title" style="margin-bottom:4px;">${escapeHtml(tpl.title)}</h2>
         <div class="f2-pageno">(${pageNum} 쪽)</div>
-        <table class="f2-tbl f2-compact">
+        <table class="f2-tbl f2-compact f2-stack-top">
+          <colgroup>
+            <col style="width:12%;">
+            <col style="width:20%;">
+            <col style="width:12%;">
+            <col style="width:20%;">
+            <col style="width:14%;">
+            <col style="width:22%;">
+          </colgroup>
           <tr>
-            <th style="width:12%;">점검자</th>
-            <td colspan="2" style="width:21%;">${escapeHtml(dispInspector)}</td>
-            <th style="width:12%;">점검일자</th>
-            <td colspan="2" style="width:21%;">${escapeHtml(dispDate)}</td>
-            <th style="width:14%;">설치위치(No.)</th>
-            <td colspan="2" style="width:20%;">${escapeHtml(dispLocation)}</td>
+            <th>점검자</th>
+            <td>${escapeHtml(dispInspector)}</td>
+            <th>점검일자</th>
+            <td>${escapeHtml(dispDate)}</td>
+            <th>설치위치(No.)</th>
+            <td>${escapeHtml(dispLocation)}</td>
           </tr>
+        </table>
+        <table class="f2-tbl f2-compact f2-stack-bottom">
+          <colgroup>
+            <col style="width:9%;">
+            <col style="width:10%;">
+            <col style="width:41%;">
+            <col style="width:4.4%;">
+            <col style="width:4.4%;">
+            <col style="width:4.4%;">
+            <col style="width:4.4%;">
+            <col style="width:4.4%;">
+            <col style="width:18%;">
+          </colgroup>
           <tr class="f2-head-row">
-            <th colspan="2" rowspan="2" style="width:18%;">점검항목</th>
-            <th rowspan="2" style="width:36%;">점검내용</th>
+            <th colspan="2" rowspan="2">점검항목</th>
+            <th rowspan="2">점검내용</th>
             <th colspan="5">점검결과</th>
-            <th rowspan="2" style="width:18%;">비고</th>
+            <th rowspan="2">비고</th>
           </tr>
           <tr class="f2-head-row">
             <th class="f2-cy">일<br>일</th>
@@ -782,30 +847,52 @@ export function renderIndividualChecklistPageHtml({
         ? `<td><input type="text" class="f2-note-input" data-f2-note="${escapeHtml(eq.id)}" data-idx="${idx}" value="${escapeHtml(noteVal)}" placeholder=""></td>`
         : `<td>${escapeHtml(noteVal)}</td>`;
 
-      return `<tr>${secTd}<td class="f2-item-text">-${escapeHtml(text)}</td>${cycleTds}${resTd}${noteTd}</tr>`;
+      return `<tr>${secTd}<td class="f2-item-text">- ${escapeHtml(text)}</td>${cycleTds}${resTd}${noteTd}</tr>`;
     }).join('');
   }).join('');
 
   return `
     <div class="a4-sheet form2-page" data-f2-page-equip="${eq ? escapeHtml(eq.id) : ''}">
       ${editBar}
+      <div class="form-kicker">■ 기계설비 유지관리기준 [별지 제2호서식]</div>
       <h2 class="form-title" style="margin-bottom:4px;">${escapeHtml(tpl.title)}</h2>
       <div class="f2-pageno">(${pageNum} 쪽)</div>
-      <table class="f2-tbl">
+      <table class="f2-tbl f2-stack-top">
+        <colgroup>
+          <col style="width:12%;">
+          <col style="width:20%;">
+          <col style="width:12%;">
+          <col style="width:20%;">
+          <col style="width:14%;">
+          <col style="width:22%;">
+        </colgroup>
         <tr>
-          <th style="width:12%;">점검자</th>
-          <td colspan="2" style="width:21%;">${escapeHtml(dispInspector)}</td>
-          <th style="width:12%;">점검일자</th>
-          <td colspan="2" style="width:21%;">${escapeHtml(dispDate)}</td>
-          <th style="width:14%;">설치위치(No.)</th>
-          <td colspan="2" style="width:20%;">${escapeHtml(dispLocation)}</td>
+          <th>점검자</th>
+          <td>${escapeHtml(dispInspector)}</td>
+          <th>점검일자</th>
+          <td>${escapeHtml(dispDate)}</td>
+          <th>설치위치(No.)</th>
+          <td>${escapeHtml(dispLocation)}</td>
         </tr>
+      </table>
+      <table class="f2-tbl f2-stack-bottom">
+        <colgroup>
+          <col style="width:11%;">
+          <col style="width:42%;">
+          <col style="width:4.4%;">
+          <col style="width:4.4%;">
+          <col style="width:4.4%;">
+          <col style="width:4.4%;">
+          <col style="width:4.4%;">
+          <col style="width:10%;">
+          <col style="width:15%;">
+        </colgroup>
         <tr class="f2-head-row">
-          <th rowspan="2" style="width:11%;">점검항목</th>
-          <th rowspan="2" style="width:41%;">점검내용</th>
+          <th rowspan="2">점검항목</th>
+          <th rowspan="2">점검내용</th>
           <th colspan="5">점검주기</th>
-          <th rowspan="2" style="width:11%;">점검결과</th>
-          <th rowspan="2" style="width:14%;">비고</th>
+          <th rowspan="2">점검결과</th>
+          <th rowspan="2">비고</th>
         </tr>
         <tr class="f2-head-row">
           <th class="f2-cy">일<br>일</th>

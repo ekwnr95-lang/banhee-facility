@@ -398,13 +398,16 @@ export function runSiteComplianceAudit(site, computeSiteRollup) {
 
   // 현재 반기(상반기/하반기) 점검표 기록 누락 장비 확인
   const now = new Date();
-  const curHalfKey = `${now.getFullYear()}-${now.getMonth() + 1 <= 6 ? 'H1' : 'H2'}`;
   const curYear = now.getFullYear();
-  const halfStart = now.getMonth() + 1 <= 6 ? `${curYear}-01-01` : `${curYear}-07-01`;
+  const isFirstHalf = now.getMonth() + 1 <= 6;
+  const curHalfKey = `${curYear}-${isFirstHalf ? '상반기' : '하반기'}`;
+  const legacyHalfKey = `${curYear}-${isFirstHalf ? 'H1' : 'H2'}`;
+  const halfStart = isFirstHalf ? `${curYear}-01-01` : `${curYear}-07-01`;
   let checkedThisHalf = 0;
   let overdueCount = 0;
   equips.forEach(e => {
-    const hasForm2 = e.checklists && e.checklists[curHalfKey] && Object.keys(e.checklists[curHalfKey].items || {}).length > 0;
+    const savedChk = e.checklists && (e.checklists[curHalfKey] || e.checklists[legacyHalfKey]);
+    const hasForm2 = Boolean(savedChk && Object.keys(savedChk.items || {}).length > 0);
     const hasLog = (e.logs || []).some(l => l.type === '점검' && String(l.date || '') >= halfStart);
     if (hasForm2 || hasLog) checkedThisHalf++;
     const dd = diffDays(e.nextCheckDate);

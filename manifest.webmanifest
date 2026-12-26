@@ -37,20 +37,20 @@
   ],
   "shortcuts": [
     {
-      "name": "명판 스캔·장비 등록",
-      "short_name": "스캔·등록",
+      "name": "장비 등록 · AI 스캔",
+      "short_name": "장비등록",
       "url": "./index.html#view=register",
       "icons": [{ "src": "./icons/icon-192.png?v=1.1.0", "sizes": "192x192" }]
     },
     {
-      "name": "건축물 · 도면",
-      "short_name": "건축물·도면",
+      "name": "건물 · 도면 관리",
+      "short_name": "건물·도면",
       "url": "./index.html#view=building",
       "icons": [{ "src": "./icons/icon-192.png?v=1.1.0", "sizes": "192x192" }]
     },
     {
-      "name": "법정 서식 출력",
-      "short_name": "서식 출력",
+      "name": "법정 서식 · QR 출력",
+      "short_name": "서식·QR",
       "url": "./index.html#view=report",
       "icons": [{ "src": "./icons/icon-192.png?v=1.1.0", "sizes": "192x192" }]
     }
