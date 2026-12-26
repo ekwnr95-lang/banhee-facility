@@ -4,13 +4,113 @@ import { ensureBuildingInSite } from './storage.js';
 import { ensureInventorySpec, buildInventorySpecFromValues, countFilledInventorySpec } from './spec-editor.js';
 
 /**
+ * 위치 편의 접두사(건물-층) 정규화
+ */
+export function buildLocationPrefix(building, floor) {
+  const b = String(building || '본관').trim().replace(/\s+/g, '') || '본관';
+  const f = String(floor || 'B1').trim().replace(/\s+/g, '').toUpperCase() || 'B1';
+  return `${b}-${f}`;
+}
+
+/**
  * 장비번호 접두사(건물-층-분류-) 정규화
  */
 export function buildCodePrefix(building, floor, cat) {
-  const b = String(building || '본관').trim().replace(/\s+/g, '') || '본관';
-  const f = String(floor || 'B1').trim().replace(/\s+/g, '').toUpperCase() || 'B1';
+  const loc = buildLocationPrefix(building, floor);
   const c = String(cat || 'PMP').trim().toUpperCase() || 'PMP';
-  return `${b}-${f}-${c}-`;
+  return `${loc}-${c}-`;
+}
+
+/**
+ * 장비번호를 위치 편의 접두사(건물-층)와 현장 전체 고유번호(분류-순번, 예: CRAC-01, PMP-01, HX-01)로 분해합니다.
+ */
+export function parseEquipmentCode(id) {
+  const s = String(id || '').trim();
+  if (!s) return null;
+  const m = /^(?:(.+)-)?([A-Z]+(?:_[A-Z]+)?)-(\d+)$/i.exec(s);
+  if (!m) return null;
+  const locationPrefix = (m[1] || '').trim();
+  const cat = m[2].toUpperCase();
+  const seq = parseInt(m[3], 10);
+  if (Number.isNaN(seq) || seq < 0) return null;
+  const seqStr = String(seq).padStart(Math.max(2, m[3].length), '0');
+  return {
+    locationPrefix,
+    cat,
+    seq,
+    coreTag: `${cat}-${seqStr}`,
+    canonicalKey: `${cat}#${seq}`
+  };
+}
+
+/**
+ * 장비번호에서 고유번호(예: PMP-01, CRAC-01, HX-01)만 추출합니다.
+ */
+export function extractCoreEquipTag(id) {
+  const parsed = parseEquipmentCode(id);
+  return parsed ? parsed.coreTag : '';
+}
+
+/**
+ * 현장 전체에서 분류별 고유번호(CRAC-01, PMP-01, HX-01 등)가 절대 중복되지 않도록 다음 장비번호를 생성합니다.
+ * - 건물·층은 작업자 편의를 위한 위치 접두사로 앞에 붙이며, 연번은 현장 전체의 동일 분류 기준으로 유일하게 채번됩니다.
+ */
+export function generateNextEquipmentCode(equipments = [], building, floor, cat) {
+  const loc = buildLocationPrefix(building, floor);
+  const c = String(cat || 'PMP').trim().toUpperCase() || 'PMP';
+  let maxSeq = 0;
+  const usedIds = new Set();
+
+  (equipments || []).forEach(eq => {
+    if (!eq || !eq.id) return;
+    usedIds.add(String(eq.id).trim());
+    const parsed = parseEquipmentCode(eq.id);
+    if (parsed && parsed.cat === c && parsed.seq > maxSeq) {
+      maxSeq = parsed.seq;
+    }
+  });
+
+  let nextSeq = maxSeq + 1;
+  let candidate = `${loc}-${c}-${String(nextSeq).padStart(2, '0')}`;
+  while (usedIds.has(candidate)) {
+    nextSeq++;
+    candidate = `${loc}-${c}-${String(nextSeq).padStart(2, '0')}`;
+  }
+  return candidate;
+}
+
+/**
+ * 전체 장비번호(본관-B1-PMP-01) 또는 고유번호(PMP-01)로 장비를 찾습니다.
+ * - 위치 이동으로 앞의 건물-층 접두사가 바뀌어도 기존 QR 라벨의 고유번호(PMP-01)로 동일 장비를 찾아줍니다.
+ */
+export function findEquipmentByCodeOrTag(equipments = [], rawQuery = '', { allowPartial = false } = {}) {
+  const list = Array.isArray(equipments) ? equipments : [];
+  const q = String(rawQuery || '').trim();
+  if (!q) return null;
+  const qLower = q.toLowerCase();
+
+  // 1) 전체 장비번호 정확 일치
+  const exact = list.find(e => String(e.id || '').toLowerCase() === qLower);
+  if (exact) return exact;
+
+  // 2) 고유번호(CRAC-01, PMP-01, HX-01 등) 일치
+  const qParsed = parseEquipmentCode(q);
+  if (qParsed) {
+    const byCore = list.find(e => {
+      const p = parseEquipmentCode(e.id);
+      return p && p.canonicalKey === qParsed.canonicalKey;
+    });
+    if (byCore) return byCore;
+  }
+
+  // 3) 선택적 부분 일치 (수동 입력 보조)
+  if (allowPartial) {
+    return list.find(e =>
+      String(e.id || '').toLowerCase().includes(qLower) ||
+      String(e.name || '').toLowerCase().includes(qLower)
+    ) || null;
+  }
+  return null;
 }
 
 function escapeRegExp(s) {
@@ -34,10 +134,12 @@ function countPinsByEquipId(drawings = []) {
 
 /**
  * 장비 번호 일괄 재생성 사전 계획(Dry-Run) 계산 — DB를 변경하지 않습니다.
+ * - CRAC-01, PMP-01, HX-01 등 {분류}-{순번}을 현장 전체 고유번호로 보장합니다.
+ * - 앞의 {건물}-{층}은 작업자 편의를 위한 위치 접두사로 취급합니다.
  * @param {object} db 현재 관리현장(site) DB
  * @param {object} options
  *  - targetIds: string[] | Set<string> | null (null이면 현장 전체)
- *  - mode: 'mismatch' (불일치/중복만 정비, 기본) | 'all' (01번부터 전체 연번 재정렬)
+ *  - mode: 'mismatch' (불일치·중복만 정비 · 위치 이동 시 고유번호 유지, 기본) | 'all' (분류별 01번부터 전체 연번 재정렬)
  *  - sortBy: 'name' (설비명 자연정렬) | 'id' (기존 번호순)
  */
 export function planBulkCodeRegeneration(db, { targetIds = null, mode = 'mismatch', sortBy = 'name' } = {}) {
@@ -48,44 +150,63 @@ export function planBulkCodeRegeneration(db, { targetIds = null, mode = 'mismatc
 
   const pinCountMap = countPinsByEquipId(db && db.drawings);
 
-  // 대상 외 장비가 사용 중인 번호는 항상 예약(충돌 방지)
+  // 대상 외 장비가 사용 중인 전체 ID 및 분류별 고유번호(CAT#seq)는 항상 예약(충돌 방지)
   const usedIds = new Set();
+  const usedCoreKeys = new Set();
+  const maxReservedByCat = new Map();
   const targetEquips = [];
+
   equips.forEach(eq => {
-    if (targetSet.has(eq.id)) targetEquips.push(eq);
-    else usedIds.add(eq.id);
+    if (targetSet.has(eq.id)) {
+      targetEquips.push(eq);
+    } else {
+      usedIds.add(eq.id);
+      const parsed = parseEquipmentCode(eq.id);
+      if (parsed) {
+        usedCoreKeys.add(parsed.canonicalKey);
+        const prevMax = maxReservedByCat.get(parsed.cat) || 0;
+        if (parsed.seq > prevMax) maxReservedByCat.set(parsed.cat, parsed.seq);
+      }
+    }
   });
 
-  // (건물-층-분류-) 그룹별로 묶기
+  // 현장 전체에서 분류(cat)별 고유번호를 매기기 위해 cat 단위로 그룹화
   const groups = new Map();
   targetEquips.forEach(eq => {
-    const prefix = buildCodePrefix(eq.building, eq.floor, eq.cat);
-    if (!groups.has(prefix)) groups.set(prefix, []);
-    groups.get(prefix).push(eq);
+    const c = String(eq.cat || 'PMP').trim().toUpperCase() || 'PMP';
+    if (!groups.has(c)) groups.set(c, []);
+    groups.get(c).push(eq);
   });
 
   const idMap = new Map();
   const changes = [];
   let unchangedCount = 0;
 
-  groups.forEach((list, prefix) => {
+  groups.forEach((list, cat) => {
     const sorted = list.slice().sort((a, b) => {
       if (sortBy === 'id') {
         const cmpId = naturalCompare(a.id, b.id);
         return cmpId !== 0 ? cmpId : naturalCompare(a.name, b.name);
       }
       const cmpName = naturalCompare(a.name, b.name);
-      return cmpName !== 0 ? cmpName : naturalCompare(a.id, b.id);
+      if (cmpName !== 0) return cmpName;
+      const cmpBld = naturalCompare(a.building, b.building);
+      if (cmpBld !== 0) return cmpBld;
+      return naturalCompare(a.id, b.id);
     });
 
     if (mode === 'all') {
       let seq = 1;
       sorted.forEach(eq => {
+        const prefix = buildCodePrefix(eq.building, eq.floor, cat);
+        let coreKey = `${cat}#${seq}`;
         let candidate = `${prefix}${String(seq).padStart(2, '0')}`;
-        while (usedIds.has(candidate)) {
+        while (usedCoreKeys.has(coreKey) || usedIds.has(candidate)) {
           seq++;
+          coreKey = `${cat}#${seq}`;
           candidate = `${prefix}${String(seq).padStart(2, '0')}`;
         }
+        usedCoreKeys.add(coreKey);
         usedIds.add(candidate);
         seq++;
         idMap.set(eq.id, candidate);
@@ -104,36 +225,84 @@ export function planBulkCodeRegeneration(db, { targetIds = null, mode = 'mismatc
         }
       });
     } else {
-      // mode === 'mismatch': 현재 접두사와 일치하고 중복되지 않은 번호는 보존(기존 QR 라벨 유지)
-      const prefixRe = new RegExp(`^${escapeRegExp(prefix)}(\\d{2,})$`);
-      const needsNew = [];
-      let maxValidSeq = 0;
+      // mode === 'mismatch':
+      // 1순위: 위치 접두사 + 분류 모두 일치하고 고유번호(CAT-NN)도 중복되지 않은 장비 → 그대로 보존
+      // 2순위: 분류는 일치하지만 건물/층 위치 접두사만 바뀐 장비 → 고유번호(CAT-NN)는 유지하고 위치 접두사만 갱신!
+      // 3순위: 분류가 바뀌었거나 고유번호(CAT-NN)가 다른 장비와 중복되는 경우 → 다음 고유번호 신규 부여
+      let maxValidSeq = maxReservedByCat.get(cat) || 0;
+      const assigned = new Set();
+      const movedSameCat = [];
+      const needsNewSeq = [];
 
-      // 타깃 외 기존 장비 중 동일 접두사 최대 연번 확인
-      usedIds.forEach(existingId => {
-        const m = prefixRe.exec(existingId);
-        if (m) maxValidSeq = Math.max(maxValidSeq, parseInt(m[1], 10));
-      });
-
+      // Pass 1: 완전 일치 + 고유번호 미충돌 우선 보존
       sorted.forEach(eq => {
+        const expectedPrefix = buildCodePrefix(eq.building, eq.floor, cat);
+        const prefixRe = new RegExp(`^${escapeRegExp(expectedPrefix)}(\\d{2,})$`);
         const m = prefixRe.exec(eq.id);
-        if (m && !usedIds.has(eq.id)) {
-          usedIds.add(eq.id);
-          maxValidSeq = Math.max(maxValidSeq, parseInt(m[1], 10));
-          idMap.set(eq.id, eq.id);
-          unchangedCount++;
-        } else {
-          needsNew.push(eq);
+        if (m) {
+          const seq = parseInt(m[1], 10);
+          const coreKey = `${cat}#${seq}`;
+          if (!usedCoreKeys.has(coreKey) && !usedIds.has(eq.id)) {
+            usedCoreKeys.add(coreKey);
+            usedIds.add(eq.id);
+            maxValidSeq = Math.max(maxValidSeq, seq);
+            idMap.set(eq.id, eq.id);
+            unchangedCount++;
+            assigned.add(eq);
+          }
         }
       });
 
-      let seq = maxValidSeq + 1;
-      needsNew.forEach(eq => {
-        let candidate = `${prefix}${String(seq).padStart(2, '0')}`;
-        while (usedIds.has(candidate)) {
-          seq++;
-          candidate = `${prefix}${String(seq).padStart(2, '0')}`;
+      // Pass 2: 분류는 동일하고 위치 접두사만 달라진 경우 → 기존 고유번호(CAT-NN) 유지 시도
+      sorted.forEach(eq => {
+        if (assigned.has(eq)) return;
+        const parsed = parseEquipmentCode(eq.id);
+        if (parsed && parsed.cat === cat) {
+          movedSameCat.push({ eq, parsed });
+        } else {
+          needsNewSeq.push(eq);
         }
+      });
+
+      movedSameCat.forEach(({ eq, parsed }) => {
+        const expectedPrefix = buildCodePrefix(eq.building, eq.floor, cat);
+        const candidate = `${expectedPrefix}${String(parsed.seq).padStart(2, '0')}`;
+        if (!usedCoreKeys.has(parsed.canonicalKey) && !usedIds.has(candidate)) {
+          usedCoreKeys.add(parsed.canonicalKey);
+          usedIds.add(candidate);
+          maxValidSeq = Math.max(maxValidSeq, parsed.seq);
+          idMap.set(eq.id, candidate);
+          if (candidate !== eq.id) {
+            changes.push({
+              oldId: eq.id,
+              newId: candidate,
+              name: eq.name,
+              building: eq.building,
+              floor: eq.floor,
+              cat: eq.cat,
+              pinCount: pinCountMap.get(eq.id) || 0
+            });
+          } else {
+            unchangedCount++;
+          }
+        } else {
+          // 다른 장비와 고유번호(예: PMP-01)가 중복됨 → Pass 3에서 새 고유번호 발급
+          needsNewSeq.push(eq);
+        }
+      });
+
+      // Pass 3: 분류 변경 또는 고유번호 중복 장비 → 다음 고유 연번 발급
+      let seq = maxValidSeq + 1;
+      needsNewSeq.forEach(eq => {
+        const expectedPrefix = buildCodePrefix(eq.building, eq.floor, cat);
+        let coreKey = `${cat}#${seq}`;
+        let candidate = `${expectedPrefix}${String(seq).padStart(2, '0')}`;
+        while (usedCoreKeys.has(coreKey) || usedIds.has(candidate)) {
+          seq++;
+          coreKey = `${cat}#${seq}`;
+          candidate = `${expectedPrefix}${String(seq).padStart(2, '0')}`;
+        }
+        usedCoreKeys.add(coreKey);
         usedIds.add(candidate);
         seq++;
         idMap.set(eq.id, candidate);

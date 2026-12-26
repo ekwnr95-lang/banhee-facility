@@ -25,6 +25,10 @@ import { FORM1_TEMPLATES, getForm1Template } from './inventory-templates.js';
 import { BuildingDrawingController } from './building-drawing.js';
 import { mountDesignSpecEditor, ensureInventorySpec, buildInventorySpecFromValues, countFilledInventorySpec } from './spec-editor.js';
 import {
+  generateNextEquipmentCode,
+  parseEquipmentCode,
+  extractCoreEquipTag,
+  findEquipmentByCodeOrTag,
   planBulkCodeRegeneration,
   applyBulkCodeRegeneration,
   bulkUpdateEquipments,
@@ -387,20 +391,15 @@ function syncFacilityMetaFromBuilding() {
   populateBuildingSuggestions();
 }
 
-// --- Code Generator ---
+// --- Code Generator (현장 전체 분류별 고유번호 CRAC-01/PMP-01/HX-01 + 편의 위치 접두사) ---
 function generateNextCode(building, floor, cat) {
-  const b = (building || '본관').trim().replace(/\s+/g, '');
-  const f = (floor || 'B1').trim().replace(/\s+/g, '').toUpperCase();
-  const c = (cat || 'PMP').trim().toUpperCase();
-  const prefix = `${b}-${f}-${c}-`;
-  let maxNum = 0;
-  db.equipments.forEach(eq => {
-    if (eq.id.startsWith(prefix)) {
-      const num = parseInt(eq.id.slice(prefix.length), 10);
-      if (!Number.isNaN(num) && num > maxNum) maxNum = num;
-    }
-  });
-  return `${prefix}${String(maxNum + 1).padStart(2, '0')}`;
+  return generateNextEquipmentCode(db.equipments, building, floor, cat);
+}
+
+function formatEquipCodeHtml(id) {
+  const parsed = parseEquipmentCode(id);
+  if (!parsed || !parsed.locationPrefix) return escapeHtml(id || '');
+  return `<span class="code-loc-prefix">${escapeHtml(parsed.locationPrefix)}-</span><span class="code-core-tag">${escapeHtml(parsed.coreTag)}</span>`;
 }
 
 function updateCodePreview() {
@@ -409,7 +408,13 @@ function updateCodePreview() {
   const c = document.getElementById('regCat').value;
   const loc = document.getElementById('regLocation') ? document.getElementById('regLocation').value : '';
   const code = generateNextCode(b, f, c);
-  document.getElementById('genCodePreview').textContent = code;
+  const previewEl = document.getElementById('genCodePreview');
+  if (previewEl) previewEl.innerHTML = formatEquipCodeHtml(code);
+  const coreTagEl = document.getElementById('genCodeCoreBadge');
+  if (coreTagEl) {
+    const core = extractCoreEquipTag(code);
+    coreTagEl.textContent = core ? `고유번호 ${core}` : '현황표 자동 연동';
+  }
   if (regSpecEditor) {
     regSpecEditor.setMeta({ code, location: loc || `${b || '본관'} ${f || 'B1'}` });
   }
@@ -1064,7 +1069,7 @@ function handleHashNavigation() {
   if (equipMatch) {
     let id = equipMatch[1];
     try { id = decodeURIComponent(id); } catch (_) {}
-    const found = db.equipments.find(e => e.id === id);
+    const found = findEquipmentByCodeOrTag(db.equipments, id, { allowPartial: false });
     if (found) {
       selectedId = found.id;
       switchView('detail');
@@ -1245,7 +1250,7 @@ function renderEquipCardHtml(e) {
       ` : ''}
       <div class="equip-main">
         <div class="equip-top">
-          <span class="equip-code">${escapeHtml(e.id)}</span>
+          <span class="equip-code">${formatEquipCodeHtml(e.id)}</span>
           <span class="equip-name">${escapeHtml(e.name)}</span>
           ${badges.join('')}
         </div>
@@ -1976,7 +1981,7 @@ function renderDetail() {
     <div class="detail-hero">
       <div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-          <span class="equip-code">${escapeHtml(eq.id)}</span>
+          <span class="equip-code">${formatEquipCodeHtml(eq.id)}</span>
           <span class="badge ${eq.perfTarget === '대상' ? 'badge-primary' : 'badge-gray'}">성능점검 ${escapeHtml(eq.perfTarget)}</span>
           <span class="badge ${checkDays !== null && checkDays <= 7 ? (checkDays < 0 ? 'badge-danger' : 'badge-warn') : 'badge-ok'}">다음 점검 ${formatDday(checkDays)}</span>
           <span class="badge ${eqAging.badgeClass}" title="${escapeHtml(eqAging.basisSource ? `기준: ${eqAging.basisSource}` : '제조년월 입력 시 자동 계산')}">${escapeHtml(eqAging.label)}</span>
@@ -2310,6 +2315,11 @@ function renderDetail() {
   document.getElementById('editSpecForm').addEventListener('submit', async ev => {
     ev.preventDefault();
     const fd = new FormData(ev.target);
+    const prevBuilding = eq.building;
+    const prevFloor = eq.floor;
+    const prevCat = eq.cat;
+    const prevId = eq.id;
+
     eq.name = fd.get('name').trim();
     eq.building = fd.get('building').trim() || (db.buildings[0] ? db.buildings[0].name : '본관');
     eq.floor = fd.get('floor').trim() || 'B1';
@@ -2330,6 +2340,20 @@ function renderDetail() {
       eq.inventorySpec = detailSpecEditor.getSpec();
     }
     ensureBuildingInSite(db, eq.building);
+
+    // 건물·층·분류가 바뀌면 위치 접두사(또는 분류 고유번호)를 자동 동기화 — 같은 분류 이동 시 고유번호(PMP-01 등)는 그대로 유지!
+    let codeMsg = '';
+    if (eq.building !== prevBuilding || eq.floor !== prevFloor || eq.cat !== prevCat) {
+      const regen = applyBulkCodeRegeneration(db, { targetIds: [prevId], mode: 'mismatch' });
+      if (regen.changedCount > 0) {
+        syncScopedIdsAfterRename(regen.idMap);
+        const core = extractCoreEquipTag(eq.id);
+        codeMsg = eq.cat === prevCat
+          ? ` (위치 접두사 갱신: ${eq.id} · 고유번호 ${core} 유지)`
+          : ` (분류 변경으로 고유번호 갱신: ${eq.id})`;
+      }
+    }
+
     (db.drawings || []).forEach(d => {
       (d.pins || []).forEach(p => {
         if (p.equipId === eq.id) {
@@ -2342,7 +2366,7 @@ function renderDetail() {
     populateBuildingSuggestions();
     renderKPIs();
     renderDetail();
-    showToast('장비 제원 및 현황표 설계값이 저장되었습니다.');
+    showToast(`장비 제원 및 현황표 설계값이 저장되었습니다.${codeMsg}`);
   });
 
   // Add Part
@@ -3111,13 +3135,12 @@ function closeQrLabelModal() {
 function openEquipmentByScannedValue(rawVal) {
   const id = parseEquipmentIdFromQr(rawVal);
   if (!id) return;
-  const exact = db.equipments.find(e => e.id.toLowerCase() === id.toLowerCase());
-  const partial = exact || db.equipments.find(e => e.id.toLowerCase().includes(id.toLowerCase()) || e.name.toLowerCase().includes(id.toLowerCase()));
-  if (partial) {
+  const found = findEquipmentByCodeOrTag(db.equipments, id, { allowPartial: true });
+  if (found) {
     closeQrScannerModal();
-    selectedId = partial.id;
+    selectedId = found.id;
     switchView('detail');
-    showToast(`장비 이동: ${partial.id}`);
+    showToast(`장비 이동: ${found.id}`);
   } else {
     showToast(`"${id}"와 일치하는 장비가 없습니다.`);
   }
