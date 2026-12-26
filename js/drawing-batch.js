@@ -2,6 +2,7 @@ import { STATUTORY_GROUPS, CAT_LABEL } from './constants.js';
 import { dateISO, escapeHtml, readDocumentOrImageFile } from './utils.js';
 import { loadGeminiConfig, ensureBuildingInSite, DRAWING_ROLES } from './storage.js';
 import { analyzeDrawingWithGemini } from './gemini-ocr.js';
+import { buildInventorySpecFromValues, summarizeInventorySpec } from './spec-editor.js';
 import {
   isCadFileName,
   parseCadFile,
@@ -60,14 +61,77 @@ const SIM_BATCH_DRAWINGS = [
       drawingType: '장비일람표',
       systemDomain: '종합',
       relevance: 'high',
-      summary: '장비일람표에서 주요 장비 4대의 상세 제원(제조사·모델·용량·전원)을 추출했습니다. 평면도·계통도의 동일 기호와 자동 병합됩니다.',
+      summary: '장비일람표에서 주요 장비 5대의 상세 제원(풍량·정압·풍량제어방식·양정·유량·동력 등)을 추출했습니다. 등록 시 법정 현황표([별지 제1호서식]) 설계값 표에 자동 기입됩니다.',
       rooms: [],
       pipes: [],
       equipments: [
-        { drawingTag: 'BP-1', cat: 'PMP', name: '부스터 급수펌프 #1', floor: 'B1', location: 'B1 기계실', maker: '한일산업', model: 'HBM-1500', capacity: '15kW / 1,200 LPM / H=65m', power: '380V 3Φ 60Hz', qty: 1, perfTarget: '대상', x: 25, y: 35, confidence: 'high', note: '장비일람표 M-001 기준 · 현장 명판 대조 권장' },
-        { drawingTag: 'HX-1', cat: 'HX', name: '급탕 판형열교환기 #1', floor: 'B1', location: 'B1 열원실', maker: '알파라발', model: 'M10-BFM', capacity: '450,000 kcal/h', power: '', qty: 1, perfTarget: '대상', x: 55, y: 35, confidence: 'high', note: '장비일람표 M-001 기준' },
-        { drawingTag: 'EXP-1', cat: 'EXP', name: '밀폐식 팽창탱크 #1', floor: 'B1', location: 'B1 열원실', maker: '대성기계', model: 'DSE-800', capacity: '800L / 0.7MPa', power: '', qty: 1, perfTarget: '대상', x: 78, y: 35, confidence: 'medium', note: '봉입압력 현장 게이지 실측 필요' },
-        { drawingTag: 'EF-2', cat: 'FAN', name: '지하주차장 배기팬 #2', floor: 'B1', location: 'B1 휀룸', maker: '금성풍력', model: 'KAF-1100', capacity: '22,000 CMH / 11kW', power: '380V 3Φ', qty: 1, perfTarget: '비대상', x: 70, y: 72, confidence: 'low', note: '리모델링 교체 가능성 — 현장 존재 여부 확인' }
+        {
+          drawingTag: 'AHU-1', cat: 'AHU', name: '공기조화기 #1 (저층부)', floor: 'B1', location: 'B1 공조실',
+          maker: '신성엔지니어링', model: 'SAH-280', formType: '단일덕트 VAV', airCtrl: '회전수 제어', humidType: '기화식',
+          capacity: '28,000 CMH / 정압 450Pa / 15kW / 인버터', power: '380V / 29A 3Φ 60Hz', qty: 1, perfTarget: '대상', x: 20, y: 28, confidence: 'high',
+          specValues: [
+            { label: '송풍기 동력', value: '15', unit: 'kW' },
+            { label: '정압', value: '450', unit: 'Pa' },
+            { label: '송풍기 회전수', value: '1,180', unit: 'rpm' },
+            { label: '송풍기 풍량', value: '28,000 / 22,000', unit: 'CMH' },
+            { label: '열교환기(코일)능력', value: '120 / 185', unit: 'kW' },
+            { label: '냉온수 입구 온도', value: '7', unit: '℃' },
+            { label: '냉온수 출구 온도', value: '12', unit: '℃' },
+            { label: '가습량', value: '18', unit: 'kg/h' },
+            { label: '필터', value: '프리+미디엄(610×610×150)', unit: '매/규격' }
+          ],
+          note: '장비일람표 M-001 기준 · 인버터 변풍량 제어'
+        },
+        {
+          drawingTag: 'BP-1', cat: 'PMP', name: '부스터 급수펌프 #1', floor: 'B1', location: 'B1 기계실',
+          maker: '한일산업', model: 'HBM-1500', formType: '다단원심 부스터', ctrlType: '대수 제어, 회전수 제어',
+          capacity: '15kW / 1,200 LPM / H=65m', power: '380V / 28A 3Φ 60Hz', qty: 1, perfTarget: '대상', x: 40, y: 35, confidence: 'high',
+          specValues: [
+            { label: '양정', value: '65', unit: 'M' },
+            { label: '유량', value: '1,200', unit: 'LPM' },
+            { label: '동력', value: '15', unit: 'kW' },
+            { label: '회전수', value: '1,750', unit: 'rpm' },
+            { label: '전압', value: '380', unit: 'V' },
+            { label: '정격전류', value: '28', unit: 'A' }
+          ],
+          note: '장비일람표 M-001 기준 · 현장 명판 대조 권장'
+        },
+        {
+          drawingTag: 'HX-1', cat: 'HX', name: '급탕 판형열교환기 #1', floor: 'B1', location: 'B1 열원실',
+          maker: '알파라발', model: 'M10-BFM', formType: '판형', usage: '급탕용',
+          capacity: '450,000 kcal/h (523 kW)', power: '', qty: 1, perfTarget: '대상', x: 60, y: 35, confidence: 'high',
+          specValues: [
+            { label: '1차측 입·출구 온도', value: '80 / 60', unit: '℃' },
+            { label: '1차측 입·출구 압력', value: '0.6 / 0.55', unit: 'MPa' },
+            { label: '2차측 입·출구 온도', value: '15 / 60', unit: '℃' },
+            { label: '2차측 입·출구 압력', value: '0.45 / 0.4', unit: 'MPa' }
+          ],
+          note: '장비일람표 M-001 기준'
+        },
+        {
+          drawingTag: 'EXP-1', cat: 'EXP', name: '밀폐식 팽창탱크 #1', floor: 'B1', location: 'B1 열원실',
+          maker: '대성기계', model: 'DSE-800', formType: '밀폐식', usage: '난방용', maxPress: '0.7 MPa',
+          capacity: '800L / 0.7MPa', power: '', qty: 1, perfTarget: '대상', x: 78, y: 35, confidence: 'medium',
+          specValues: [
+            { label: '최고 사용 압력', value: '0.7', unit: 'MPa' },
+            { label: '탱크 용량', value: '800', unit: 'ℓ' }
+          ],
+          note: '봉입압력 현장 게이지 실측 필요'
+        },
+        {
+          drawingTag: 'EF-2', cat: 'FAN', name: '지하주차장 배기팬 #2', floor: 'B1', location: 'B1 휀룸',
+          maker: '금성풍력', model: 'KAF-1100', formType: '축류팬', airCtrl: '정풍량',
+          capacity: '22,000 CMH / 정압 350Pa / 11kW', power: '380V / 21A 3Φ', qty: 1, perfTarget: '비대상', x: 70, y: 72, confidence: 'low',
+          specValues: [
+            { label: '풍량', value: '22,000', unit: 'CMH' },
+            { label: '정압', value: '350', unit: 'Pa' },
+            { label: '동력', value: '11', unit: 'kW' },
+            { label: '회전수', value: '1,450', unit: 'rpm' },
+            { label: '모터 전압', value: '380', unit: 'V' },
+            { label: '모터 전류', value: '21', unit: 'A' }
+          ],
+          note: '리모델링 교체 가능성 — 현장 존재 여부 확인'
+        }
       ]
     }
   },
@@ -190,6 +254,21 @@ export function autoMergeBatchCandidates(queue) {
         if (!m.power && c.power) m.power = c.power;
         if (m.floor === '전체' && c.floor && c.floor !== '전체') m.floor = c.floor;
         if (!m.location && c.location) m.location = c.location;
+        // 법정 현황표([별지 제1호서식]) 상세 필드·설계값도 누락 없이 마스터로 병합
+        ['formType', 'airCtrl', 'ctrlType', 'startType', 'refrigerant', 'humidType', 'maxPress', 'usage'].forEach(k => {
+          if (!m[k] && c[k]) m[k] = c[k];
+        });
+        if (Array.isArray(c.specValues) && c.specValues.length) {
+          if (!Array.isArray(m.specValues)) m.specValues = [];
+          const existingLabels = new Set(m.specValues.map(s => String(s.label || '').replace(/\s+/g, '').toLowerCase()));
+          c.specValues.forEach(sv => {
+            const keyLbl = String(sv && sv.label || '').replace(/\s+/g, '').toLowerCase();
+            if (sv && sv.value && keyLbl && !existingLabels.has(keyLbl)) {
+              m.specValues.push({ ...sv });
+              existingLabels.add(keyLbl);
+            }
+          });
+        }
 
         c._selected = false;
         c._pinOnly = true;
@@ -574,6 +653,26 @@ export class DrawingBatchController {
         const cat = CAT_LABEL[c.cat] ? c.cat : 'ETC';
         const newId = this.generateNextCode(building, fl, cat);
         const sheetRef = item.drawingNo ? `${item.drawingNo} ${item.autoTitle}` : item.autoTitle;
+        const autoInventorySpec = buildInventorySpecFromValues({
+          cat,
+          maker: (c.maker || '').trim(),
+          model: (c.model || '').trim(),
+          capacity: (c.capacity || '').trim(),
+          power: (c.power || '').trim(),
+          formType: (c.formType || '').trim(),
+          startType: (c.startType || '').trim(),
+          refrigerant: (c.refrigerant || '').trim(),
+          humidType: (c.humidType || '').trim(),
+          maxPress: (c.maxPress || '').trim(),
+          airCtrl: (c.airCtrl || '').trim(),
+          ctrlType: (c.ctrlType || '').trim(),
+          usage: (c.usage || '').trim(),
+          name: c.name.trim(),
+          ref: `도면 일괄추출(${c.drawingTag || sheetRef})`,
+          note: (c.note || '').trim(),
+          specValues: Array.isArray(c.specValues) ? c.specValues : [],
+          sourceNote: `장비일람표·도면(${c.drawingTag || sheetRef}) 자동 추출`
+        });
         const newEq = {
           id: newId,
           building,
@@ -593,7 +692,7 @@ export class DrawingBatchController {
           ref: `도면 일괄추출(${c.drawingTag || sheetRef})${c.note ? ' · ' + c.note : ''}`,
           photoDataUrl: '',
           photos: [],
-          inventorySpec: {},
+          inventorySpec: autoInventorySpec,
           checklists: {},
           parts: [],
           logs: [{
@@ -922,6 +1021,25 @@ export class DrawingBatchController {
               const confBadge = c.confidence === 'high'
                 ? '<span class="badge badge-ok">판독 명확</span>'
                 : (c.confidence === 'low' ? '<span class="badge badge-danger">불확실·실측필수</span>' : '<span class="badge badge-warn">현장 확인 권장</span>');
+              const previewSpec = buildInventorySpecFromValues({
+                cat: c.cat || 'ETC',
+                maker: c.maker || '',
+                model: c.model || '',
+                capacity: c.capacity || '',
+                power: c.power || '',
+                formType: c.formType || '',
+                startType: c.startType || '',
+                refrigerant: c.refrigerant || '',
+                humidType: c.humidType || '',
+                maxPress: c.maxPress || '',
+                airCtrl: c.airCtrl || '',
+                ctrlType: c.ctrlType || '',
+                usage: c.usage || '',
+                name: c.name || '',
+                note: c.note || '',
+                specValues: Array.isArray(c.specValues) ? c.specValues : []
+              });
+              const specSummary = summarizeInventorySpec(c.cat || 'ETC', previewSpec, 7);
               return `
                 <div class="cand-card ${c._selected ? '' : 'dimmed'} ${c._pinOnly ? 'is-pin-only' : ''}">
                   <div class="cand-card-head">
@@ -932,6 +1050,7 @@ export class DrawingBatchController {
                     <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
                       <span class="badge badge-primary">${escapeHtml(item.drawingNo || item.autoCategory)} · ${escapeHtml(item.autoCategory)}</span>
                       ${c._pinOnly ? `<span class="badge badge-ok">위치핀 연동 (${escapeHtml(c._mergedMasterLabel)} 제원 병합)</span>` : ''}
+                      ${specSummary.totalCount > 0 && !c._pinOnly ? `<span class="badge badge-ok">현황표 설계값 ${specSummary.totalCount}건 자동채움</span>` : ''}
                       ${confBadge}
                       ${dup && !c._pinOnly ? `<span class="badge badge-warn" title="유사 장비: ${escapeHtml(dup.id)} ${escapeHtml(dup.name)}">기존 유사장비(${escapeHtml(dup.id)})</span>` : ''}
                       <button type="button" class="btn btn-danger-soft btn-xs" data-cand-del="${escapeHtml(item.uid)}" data-local-idx="${localIdx}">제외</button>
@@ -976,6 +1095,13 @@ export class DrawingBatchController {
                       <input class="input" data-cand-field="note" data-uid="${escapeHtml(item.uid)}" data-local-idx="${localIdx}" value="${escapeHtml(c.note || '')}">
                     </div>
                   </div>
+                  ${specSummary.pills.length && !c._pinOnly ? `
+                    <div class="cand-f1-preview">
+                      <span class="cand-f1-label">[별지 제1호] 현황표 자동 기입 예정:</span>
+                      ${specSummary.pills.map(p => `<span class="cand-f1-pill">${escapeHtml(p)}</span>`).join('')}
+                      ${specSummary.totalCount > specSummary.pills.length ? `<span class="cand-f1-pill">+${specSummary.totalCount - specSummary.pills.length}건 더</span>` : ''}
+                    </div>
+                  ` : ''}
                 </div>
               `;
             }).join('')}
@@ -1386,16 +1512,19 @@ export class DrawingBatchController {
     });
 
     pane.querySelectorAll('[data-cand-field]').forEach(el => {
-      const update = () => {
+      const update = rerender => {
         const item = this.queue.find(q => q.uid === el.dataset.uid);
         if (!item) return;
         const c = item.candidates[Number(el.dataset.localIdx)];
         if (!c) return;
         const field = el.dataset.candField;
         c[field] = field === 'qty' ? (Number(el.value) || 1) : el.value;
+        if (rerender && (field === 'cat' || field === 'capacity')) {
+          this.onRequestRender();
+        }
       };
-      el.addEventListener('input', update);
-      el.addEventListener('change', update);
+      el.addEventListener('input', () => update(false));
+      el.addEventListener('change', () => update(true));
     });
 
     const btnMapsOnly = document.getElementById('btnBatchMapsOnly');

@@ -1,7 +1,7 @@
 import { STATUTORY_GROUPS, CAT_LABEL, CAT_GROUP_MAP } from './constants.js';
 import { FORM2_COVER_LEFT, FORM2_COVER_RIGHT, getForm2Template } from './checklist-templates.js';
 import { FORM1_COVER_LEFT, FORM1_COVER_RIGHT, getForm1Template } from './inventory-templates.js';
-import { ensureInventorySpec } from './spec-editor.js';
+import { ensureInventorySpec, buildInventorySpecFromValues, countFilledInventorySpec } from './spec-editor.js';
 import { escapeHtml, sortLogs } from './utils.js';
 import { buildEquipmentQrPayload, generateQrSvg } from './qr.js';
 
@@ -158,10 +158,27 @@ export function renderIndividualInventoryPageHtml({
   const hiddenCount = (tpl.specRows || []).filter((_, i) => hiddenRowSet.has(i)).length
     + (tpl.topFields || []).filter(f => hiddenTopSet.has(f.key)).length;
 
+  const canAutoFill = Boolean(interactive && eq && (eq.capacity || eq.power || eq.ref || eq.name)) && (() => {
+    const preview = buildInventorySpecFromValues({
+      cat: eq.cat,
+      baseSpec: saved,
+      maker: eq.maker || '',
+      model: eq.model || '',
+      capacity: eq.capacity || '',
+      power: eq.power || '',
+      mfgDate: eq.mfgDate || '',
+      ref: eq.ref || '',
+      name: eq.name || '',
+      overwrite: false
+    });
+    return countFilledInventorySpec(preview).designTotal > countFilledInventorySpec(saved).designTotal;
+  })();
+
   const editBar = (interactive && eq) ? `
     <div class="f2-edit-bar no-print">
       <span class="f2-edit-hint">설계값·제원을 직접 입력하고, 행 추가(+) 및 불필요한 항목 삭제(×)를 자유롭게 조정한 뒤 저장하세요.</span>
       <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        ${canAutoFill ? `<button type="button" class="btn btn-ok-soft btn-xs" data-f1-autofill="${escapeHtml(eq.id)}">제원 → 설계값 자동 채움</button>` : ''}
         <button type="button" class="btn btn-soft btn-xs" data-f1-add-custom="${escapeHtml(eq.id)}">+ 설계값 항목 추가</button>
         ${hiddenCount > 0 ? `<button type="button" class="btn btn-secondary btn-xs" data-f1-restore="${escapeHtml(eq.id)}">기본항목 복원 (${hiddenCount})</button>` : ''}
         <button type="button" class="btn btn-primary btn-xs" data-f1-save="${escapeHtml(eq.id)}">이 현황표 저장</button>

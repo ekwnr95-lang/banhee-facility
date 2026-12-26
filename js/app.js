@@ -23,7 +23,7 @@ import {
 import { FORM2_TEMPLATES } from './checklist-templates.js';
 import { FORM1_TEMPLATES } from './inventory-templates.js';
 import { BuildingDrawingController } from './building-drawing.js';
-import { mountDesignSpecEditor, ensureInventorySpec } from './spec-editor.js';
+import { mountDesignSpecEditor, ensureInventorySpec, buildInventorySpecFromValues, countFilledInventorySpec } from './spec-editor.js';
 import {
   LAW_VERIFIED_META,
   PRACTICAL_LAW_TIPS,
@@ -2056,6 +2056,66 @@ function bindForm1InteractiveEvents(sheet) {
     });
   });
 
+  sheet.querySelectorAll('[data-f1-autofill]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const eq = db.equipments.find(e => e.id === btn.dataset.f1Autofill);
+      if (!eq) return;
+      eq.inventorySpec = buildInventorySpecFromValues({
+        cat: eq.cat,
+        baseSpec: eq.inventorySpec,
+        maker: eq.maker || '',
+        model: eq.model || '',
+        capacity: eq.capacity || '',
+        power: eq.power || '',
+        mfgDate: eq.mfgDate || '',
+        ref: eq.ref || '',
+        name: eq.name || '',
+        sourceNote: '제원 텍스트 자동 추출',
+        overwrite: false
+      });
+      await persistDB();
+      renderReport();
+      showToast(`${eq.id} 장비 제원에서 현황표 설계값·제어방식을 자동 채움했습니다.`);
+    });
+  });
+
+  const autoFillAllBtn = sheet.querySelector('[data-f1-autofill-all]');
+  if (autoFillAllBtn) {
+    autoFillAllBtn.addEventListener('click', async () => {
+      const targetEquips = reportBuildingFilter
+        ? db.equipments.filter(e => (e.building || '본관') === reportBuildingFilter)
+        : db.equipments;
+      let filledEquips = 0;
+      targetEquips.forEach(eq => {
+        const before = countFilledInventorySpec(eq.inventorySpec).designTotal;
+        const next = buildInventorySpecFromValues({
+          cat: eq.cat,
+          baseSpec: eq.inventorySpec,
+          maker: eq.maker || '',
+          model: eq.model || '',
+          capacity: eq.capacity || '',
+          power: eq.power || '',
+          mfgDate: eq.mfgDate || '',
+          ref: eq.ref || '',
+          name: eq.name || '',
+          sourceNote: '기존 제원 일괄 자동 추출',
+          overwrite: false
+        });
+        if (countFilledInventorySpec(next).designTotal > before) {
+          eq.inventorySpec = next;
+          filledEquips++;
+        }
+      });
+      if (filledEquips > 0) {
+        await persistDB();
+        renderReport();
+        showToast(`총 ${filledEquips}대 장비의 현황표 설계값·제어방식을 자동 채움했습니다.`);
+      } else {
+        showToast('추가로 자동 추출할 설계값이 없습니다.');
+      }
+    });
+  }
+
   sheet.querySelectorAll('[data-f1-save]').forEach(btn => {
     btn.addEventListener('click', async () => {
       const eq = db.equipments.find(e => e.id === btn.dataset.f1Save);
@@ -2134,7 +2194,30 @@ function renderReport() {
     halfToggle.style.display = 'flex';
     invScopeSel.style.display = 'inline-block';
     chkScopeSel.style.display = 'none';
-    sheet.innerHTML = renderInventoryReportHtml({
+    const fillableCount = reportDb.equipments.filter(eq => {
+      if (!(eq.capacity || eq.power || eq.ref || eq.name)) return false;
+      const before = countFilledInventorySpec(eq.inventorySpec).designTotal;
+      const next = buildInventorySpecFromValues({
+        cat: eq.cat,
+        baseSpec: eq.inventorySpec,
+        maker: eq.maker || '',
+        model: eq.model || '',
+        capacity: eq.capacity || '',
+        power: eq.power || '',
+        mfgDate: eq.mfgDate || '',
+        ref: eq.ref || '',
+        name: eq.name || '',
+        overwrite: false
+      });
+      return countFilledInventorySpec(next).designTotal > before;
+    }).length;
+    const bulkAutoFillBanner = (fillableCount > 0 && !currentInventoryScope.startsWith('blank:')) ? `
+      <div class="f2-edit-bar no-print" style="margin-bottom:12px;">
+        <span class="f2-edit-hint"><strong>자동 채움 가능 (${fillableCount}대):</strong> 기존에 등록된 장비의 규격·전원·비고 텍스트에서 풍량·정압·양정·제어방식 등을 현황표 설계값 칸에 한 번에 채울 수 있습니다. (이미 입력된 값은 유지)</span>
+        <button type="button" class="btn btn-ok-soft btn-xs" data-f1-autofill-all="1">기존 장비 ${fillableCount}대 현황표 일괄 자동 채움</button>
+      </div>
+    ` : '';
+    sheet.innerHTML = bulkAutoFillBanner + renderInventoryReportHtml({
       db: reportDb, facility, address, inspector, baseDate,
       year: currentReportYear, half: currentHalf, scope: currentInventoryScope
     });
@@ -2549,6 +2632,12 @@ function bindEvents() {
           capacity: res.capacity,
           power: res.power,
           formType: res.formType,
+          airCtrl: res.airCtrl,
+          ctrlType: res.ctrlType,
+          startType: res.startType,
+          refrigerant: res.refrigerant,
+          humidType: res.humidType,
+          usage: res.usage,
           maxPress: res.maxPress,
           mfgDate: res.mfgDate,
           ref: res.notes,

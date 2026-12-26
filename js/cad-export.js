@@ -4,6 +4,7 @@
 import { CAT_LABEL } from './constants.js';
 import { dateISO } from './utils.js';
 import { inferDrawingMetadata } from './cad-parser.js';
+import { buildInventorySpecFromValues, countFilledInventorySpec } from './spec-editor.js';
 
 export const SVG_W = 1000;
 export const SVG_H = 650;
@@ -743,6 +744,26 @@ export function importCadSyncBundle(rawObj, db, generateNextCode) {
       ? src.id
       : generateNextCode(bld, fl, cat);
 
+    const existingSpec = (src.inventorySpec && typeof src.inventorySpec === 'object') ? src.inventorySpec : {};
+    const hydratedSpec = countFilledInventorySpec(existingSpec).designTotal > 0
+      ? existingSpec
+      : buildInventorySpecFromValues({
+          cat,
+          baseSpec: existingSpec,
+          maker: src.maker || '',
+          model: src.model || '',
+          capacity: src.capacity || '',
+          power: src.power || '',
+          formType: src.formType || '',
+          airCtrl: src.airCtrl || '',
+          ctrlType: src.ctrlType || '',
+          mfgDate: src.mfgDate || '',
+          ref: src.ref || '',
+          name: src.name || '',
+          specValues: src.specValues || [],
+          sourceNote: `AutoCAD 연동(${drwSrc.sourceFileName || drwSrc.title || 'CAD'}) 자동 추출`
+        });
+
     const newEq = {
       id: assignedId,
       building: bld,
@@ -762,7 +783,7 @@ export function importCadSyncBundle(rawObj, db, generateNextCode) {
       ref: src.ref || `AutoCAD 패키지 연동 (${drwSrc.sourceFileName || drwSrc.title || 'CAD'})`,
       photoDataUrl: '',
       photos: [],
-      inventorySpec: (src.inventorySpec && typeof src.inventorySpec === 'object') ? src.inventorySpec : {},
+      inventorySpec: hydratedSpec,
       checklists: {},
       parts: [],
       logs: [{

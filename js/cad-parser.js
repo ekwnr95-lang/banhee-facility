@@ -1150,7 +1150,7 @@ const MECH_RULES = [
 ];
 
 const ROOM_KW = /(기계실|열원실|공조실|펌프실|저수조실|물탱크실|휀룸|팬룸|환기실|보일러실|냉동기실|전기실|발전기실|방재실|옥상|지하\s*\d+층|mechanical\s*room|pump\s*room|ahu\s*room|fan\s*room)/i;
-const SPEC_KW = /(\d[\d.,]*\s*(kw|hp|lpm|cmh|cmm|rt|usrt|kcal|m3\/h|㎥\/h|m³\/h|톤|ton|kpa|mpa|bar|mmaq|mmh2o|v|a|hz|ø|mm|ea|대))/i;
+const SPEC_KW = /(\d[\d.,]*\s*(kw|hp|lpm|cmh|cmm|l\/s|rt|usrt|kcal|m3\/h|㎥\/h|m³\/h|톤|ton|kpa|mpa|pa|bar|mmaq|mmh2o|rpm|v|a|hz|ø|mm|ea|대)|정압|양정|풍량|인버터|정풍량|변풍량|\bvav\b|회전수\s*제어|대수\s*제어)/i;
 
 function scoreCadText(text) {
   let score = 0;
@@ -1269,24 +1269,37 @@ export function extractCandidatesOfflineFromCad(parsedCad, enabledLayersSet, pro
     }
     if (!matchedCat) return;
 
-    // 인근(좌표 반경 12% 이내)에 규격/용량 텍스트가 있으면 자동 연결
-    let capacity = '';
+    // 인근(좌표 반경 12% 이내 또는 일람표 같은 가로 행)에 규격/용량/정압/제어방식 텍스트가 있으면 최대 4건 자동 결합
+    const specParts = [];
     let extraNote = '';
-    const specMatch = t.text.match(SPEC_KW);
-    if (specMatch) capacity = t.text;
+    if (SPEC_KW.test(t.text)) specParts.push(t.text.trim());
 
-    if (!capacity) {
-      for (let j = 0; j < visibleTexts.length; j++) {
-        if (j === idx || usedIdx.has(j)) continue;
-        const other = visibleTexts[j];
-        const dist = Math.hypot(other.px - t.px, other.py - t.py);
-        if (dist <= 11 && SPEC_KW.test(other.text)) {
-          capacity = other.text;
-          usedIdx.add(j);
-          break;
+    const nearbySpecs = [];
+    for (let j = 0; j < visibleTexts.length; j++) {
+      if (j === idx || usedIdx.has(j)) continue;
+      const other = visibleTexts[j];
+      const dx = other.px - t.px;
+      const dy = Math.abs(other.py - t.py);
+      const dist = Math.hypot(dx, dy);
+      const sameScheduleRow = dy <= 2.4 && dx >= -4 && dx <= 42;
+      if ((dist <= 11 || sameScheduleRow) && SPEC_KW.test(other.text)) {
+        // 다른 장비 기호가 붙은 항목은 가로 결합 제외
+        const isOtherEquip = MECH_RULES.some(r => r.kw.test(other.text)) && !SPEC_KW.test(other.text.replace(/[A-Z]{1,4}[-_ ]?\d+/gi, ''));
+        if (!isOtherEquip) {
+          nearbySpecs.push({ j, text: other.text.trim(), dist, sameScheduleRow, dx });
         }
       }
     }
+    nearbySpecs
+      .sort((a, b) => (a.sameScheduleRow === b.sameScheduleRow ? a.dist - b.dist : (a.sameScheduleRow ? -1 : 1)))
+      .slice(0, 4)
+      .forEach(sp => {
+        if (!specParts.includes(sp.text)) {
+          specParts.push(sp.text);
+          usedIdx.add(sp.j);
+        }
+      });
+    const capacity = specParts.join(' / ');
 
     // 가장 가까운 실명 찾기
     let nearestRoom = rooms[0] ? rooms[0].name : `${floorHint || 'B1'} 기계실`;
@@ -1319,7 +1332,7 @@ export function extractCandidatesOfflineFromCad(parsedCad, enabledLayersSet, pro
       location: nearestRoom,
       maker: '',
       model: '',
-      capacity: capacity.slice(0, 60),
+      capacity: capacity.slice(0, 120),
       power: '',
       qty: 1,
       perfTarget: '확인필요',
