@@ -1357,22 +1357,43 @@ details.guide-box li { margin-bottom: 4px; }
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 240px;
+  max-height: 280px;
   overflow-y: auto;
+  flex-shrink: 0;
 }
 .site-modal-item {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  gap: 8px;
   padding: 10px 12px;
   border: 1px solid var(--border);
   border-radius: 10px;
   background: #fff;
+  flex-shrink: 0;
+}
+.site-modal-item-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.site-modal-item-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
 }
 .site-modal-item.active {
   border-color: var(--primary);
   background: #f0f6ff;
+}
+.site-modal-item.confirming-delete {
+  border-color: #fda4af;
+  background: #fff5f6;
+}
+.site-delete-confirm-bar {
+  padding-top: 8px;
+  border-top: 1px dashed #fecdd3;
 }
 .site-add-box {
   border-top: 1px solid var(--border);

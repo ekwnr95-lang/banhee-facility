@@ -62,6 +62,7 @@ let buildingCtrl = null;
 let regSpecEditor = null;
 let currentTipIndex = 0;
 let activeLawTab = 'audit';
+let pendingDeleteSiteId = null;
 
 // --- Toast ---
 let toastTimer = null;
@@ -182,37 +183,108 @@ async function switchActiveSite(siteId) {
   showToast(`관리현장 전환: ${db.name}`);
 }
 
+async function deleteSiteById(siteId) {
+  const target = (rootDB.sites || []).find(x => x.id === siteId);
+  if (!target) return;
+  const wasActive = rootDB.activeSiteId === target.id;
+  const isLastSite = rootDB.sites.length <= 1;
+
+  if (isLastSite) {
+    const fresh = createNewSite({
+      name: '새 관리현장',
+      managerName: target.managerName || '홍길동 (기계설비유지관리자)',
+      firstBuildingName: '본관'
+    });
+    rootDB.sites = [fresh];
+    rootDB.activeSiteId = fresh.id;
+  } else {
+    rootDB.sites = rootDB.sites.filter(x => x.id !== target.id);
+    if (wasActive) {
+      rootDB.activeSiteId = rootDB.sites[0].id;
+    }
+  }
+
+  pendingDeleteSiteId = null;
+  db = getActiveSite(rootDB);
+
+  if (wasActive || isLastSite) {
+    selectedId = db.equipments[0] ? db.equipments[0].id : null;
+    kpiFilter = 'all';
+    buildingFilter = '';
+    reportBuildingFilter = '';
+    if (buildingCtrl) {
+      buildingCtrl.selectedBuildingId = db.buildings[0] ? db.buildings[0].id : null;
+      buildingCtrl.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
+      buildingCtrl.selectedPinId = null;
+    }
+    const regB = document.getElementById('regBuilding');
+    if (regB && db.buildings[0]) regB.value = db.buildings[0].name;
+    syncFacilityMetaFromBuilding();
+  }
+
+  await persistDB();
+  renderSiteSwitchers();
+  populateBuildingSuggestions();
+  renderSiteModalList();
+  if (activeView === 'dashboard') renderDashboard();
+  if (activeView === 'building' && buildingCtrl) buildingCtrl.render();
+  if (activeView === 'detail') renderDetail();
+  if (activeView === 'report') renderReport();
+  updateCodePreview();
+  showToast(isLastSite
+    ? `"${target.name}" 현장을 삭제하고 빈 관리현장으로 초기화했습니다.`
+    : `"${target.name}" 현장을 삭제했습니다.`);
+}
+
 function renderSiteModalList() {
   const wrap = document.getElementById('siteListContainer');
   if (!wrap) return;
   const sites = rootDB.sites || [];
   wrap.innerHTML = sites.map(s => {
     const isAct = s.id === rootDB.activeSiteId;
+    const isConfirming = pendingDeleteSiteId === s.id;
+    const isLast = sites.length <= 1;
     const rollup = computeSiteRollup(s);
     const areaText = rollup.totalFloorAreaSum > 0 ? `${rollup.totalFloorAreaSum.toLocaleString()}㎡` : '면적 미입력';
     return `
-      <div class="site-modal-item ${isAct ? 'active' : ''}">
-        <div style="flex:1;min-width:0;">
-          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-            <strong>${escapeHtml(s.name)}</strong>
-            ${isAct ? '<span class="badge badge-primary">현재 선택</span>' : ''}
-            <span class="badge badge-gray">${rollup.buildingCount}동 · ${areaText}</span>
-            <span class="badge badge-gray">장비 ${(s.equipments || []).length}대</span>
+      <div class="site-modal-item ${isAct ? 'active' : ''} ${isConfirming ? 'confirming-delete' : ''}">
+        <div class="site-modal-item-row">
+          <div style="flex:1;min-width:0;">
+            <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+              <strong>${escapeHtml(s.name)}</strong>
+              ${isAct ? '<span class="badge badge-primary">현재 선택</span>' : ''}
+              <span class="badge badge-gray">${rollup.buildingCount}동 · ${areaText}</span>
+              <span class="badge badge-gray">장비 ${(s.equipments || []).length}대</span>
+            </div>
+            <div style="font-size:12px;color:var(--text-sub);margin-top:2px;">
+              ${s.ownerManager ? `관리주체: ${escapeHtml(s.ownerManager)} · ` : ''}${escapeHtml(s.roadAddress || '주소 미입력')}
+            </div>
           </div>
-          <div style="font-size:12px;color:var(--text-sub);margin-top:2px;">
-            ${s.ownerManager ? `관리주체: ${escapeHtml(s.ownerManager)} · ` : ''}${escapeHtml(s.roadAddress || '주소 미입력')}
+          <div class="site-modal-item-actions">
+            ${!isAct ? `<button type="button" class="btn btn-primary btn-xs" data-site-switch="${escapeHtml(s.id)}">전환</button>` : ''}
+            <button type="button" class="btn btn-danger-soft btn-xs" data-site-del="${escapeHtml(s.id)}">${isLast ? '삭제·비우기' : '삭제'}</button>
           </div>
         </div>
-        <div style="display:flex;gap:6px;flex-shrink:0;">
-          ${!isAct ? `<button type="button" class="btn btn-primary btn-xs" data-site-switch="${escapeHtml(s.id)}">전환</button>` : ''}
-          ${sites.length > 1 ? `<button type="button" class="btn btn-danger-soft btn-xs" data-site-del="${escapeHtml(s.id)}">삭제</button>` : ''}
-        </div>
+        ${isConfirming ? `
+          <div class="site-delete-confirm-bar">
+            <div style="font-size:12px;color:var(--danger);line-height:1.45;">
+              ${isLast
+                ? `<strong>"${escapeHtml(s.name)}"</strong>은 마지막 현장입니다. 삭제하면 소속 건물 ${rollup.buildingCount}동·장비 ${(s.equipments || []).length}대가 비워지고 빈 새 현장이 생성됩니다.`
+                : `<strong>"${escapeHtml(s.name)}"</strong>과 소속 건물 ${rollup.buildingCount}동·장비 ${(s.equipments || []).length}대를 영구 삭제할까요?`}
+            </div>
+            <div style="display:flex;gap:6px;justify-content:flex-end;margin-top:6px;">
+              <button type="button" class="btn btn-secondary btn-xs" data-site-del-cancel>취소</button>
+              <button type="button" class="btn btn-danger btn-xs" data-site-del-ok="${escapeHtml(s.id)}">${isLast ? '삭제 후 초기화' : '삭제 확정'}</button>
+            </div>
+          </div>
+        ` : ''}
       </div>
     `;
   }).join('');
 
   wrap.querySelectorAll('[data-site-switch]').forEach(btn => {
     btn.addEventListener('click', async () => {
+      pendingDeleteSiteId = null;
       await switchActiveSite(btn.dataset.siteSwitch);
       document.getElementById('siteModal').classList.remove('open');
     });
@@ -220,34 +292,28 @@ function renderSiteModalList() {
 
   wrap.querySelectorAll('[data-site-del]').forEach(btn => {
     btn.addEventListener('click', () => {
-      const target = rootDB.sites.find(x => x.id === btn.dataset.siteDel);
-      if (!target || rootDB.sites.length <= 1) return;
-      openConfirm({
-        title: '관리현장 삭제',
-        desc: `"${target.name}" 관리현장과 소속 건물 ${(target.buildings || []).length}동 · 장비 ${(target.equipments || []).length}대를 모두 삭제할까요?`,
-        okText: '현장 삭제',
-        onOk: async () => {
-          rootDB.sites = rootDB.sites.filter(x => x.id !== target.id);
-          if (rootDB.activeSiteId === target.id) {
-            rootDB.activeSiteId = rootDB.sites[0].id;
-            db = getActiveSite(rootDB);
-            selectedId = db.equipments[0] ? db.equipments[0].id : null;
-          }
-          await persistDB();
-          renderSiteSwitchers();
-          populateBuildingSuggestions();
-          renderSiteModalList();
-          if (activeView === 'dashboard') renderDashboard();
-          if (activeView === 'building' && buildingCtrl) buildingCtrl.render();
-          if (activeView === 'report') renderReport();
-          showToast(`"${target.name}" 현장을 삭제했습니다.`);
-        }
-      });
+      const id = btn.dataset.siteDel;
+      pendingDeleteSiteId = (pendingDeleteSiteId === id) ? null : id;
+      renderSiteModalList();
+    });
+  });
+
+  wrap.querySelectorAll('[data-site-del-cancel]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      pendingDeleteSiteId = null;
+      renderSiteModalList();
+    });
+  });
+
+  wrap.querySelectorAll('[data-site-del-ok]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      await deleteSiteById(btn.dataset.siteDelOk);
     });
   });
 }
 
 function openSiteModal() {
+  pendingDeleteSiteId = null;
   renderSiteModalList();
   const mgrInp = document.getElementById('newSiteMgr');
   if (mgrInp && !mgrInp.value && db && db.managerName) mgrInp.value = db.managerName;
@@ -2310,7 +2376,10 @@ function bindEvents() {
     const btn = document.getElementById(id);
     if (btn) btn.addEventListener('click', openSiteModal);
   });
-  const closeSiteModal = () => document.getElementById('siteModal').classList.remove('open');
+  const closeSiteModal = () => {
+    pendingDeleteSiteId = null;
+    document.getElementById('siteModal').classList.remove('open');
+  };
   document.getElementById('btnCloseSiteModal').addEventListener('click', closeSiteModal);
   document.getElementById('siteModal').addEventListener('click', ev => { if (ev.target.id === 'siteModal') closeSiteModal(); });
   document.getElementById('addSiteForm').addEventListener('submit', async ev => {
