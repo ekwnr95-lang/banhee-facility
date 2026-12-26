@@ -182,6 +182,8 @@ async function switchActiveSite(siteId) {
   if (buildingCtrl) {
     buildingCtrl.selectedBuildingId = db.buildings[0] ? db.buildings[0].id : null;
     buildingCtrl.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
+    buildingCtrl.mapBuildingFilter = '';
+    if (buildingCtrl.batchController) buildingCtrl.batchController.uploadBuilding = '';
     buildingCtrl.selectedPinId = null;
   }
   const regB = document.getElementById('regBuilding');
@@ -352,6 +354,8 @@ async function applyLoadedDB(newDb, fromRemoteSync) {
   if (buildingCtrl) {
     buildingCtrl.selectedBuildingId = db.buildings[0] ? db.buildings[0].id : null;
     buildingCtrl.selectedDrawingId = db.drawings[0] ? db.drawings[0].id : null;
+    buildingCtrl.mapBuildingFilter = '';
+    if (buildingCtrl.batchController) buildingCtrl.batchController.uploadBuilding = '';
   }
   await persistDB({ fromRemoteSync, keepTimestamp: fromRemoteSync });
   renderSiteSwitchers();

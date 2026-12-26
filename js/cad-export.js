@@ -494,6 +494,7 @@ export function buildCadSyncBundle(drw, db) {
     siteName: (db && db.name) || '',
     drawing: {
       id: drw.id,
+      building: drw.building || '',
       drawingRole: drw.drawingRole || 'as_built',
       drawingNo: drw.drawingNo || '',
       title: drw.title || '',
@@ -687,7 +688,7 @@ export function convertAutoCadRawToBundle(rawObj) {
  * Validates and imports a banhee-cad-bundle-v1 (or banhee-autocad-raw-v1) JSON.
  * Returns { drawing, addedEquips, updatedEquips, summary }.
  */
-export function importCadSyncBundle(rawObj, db, generateNextCode) {
+export function importCadSyncBundle(rawObj, db, generateNextCode, options = {}) {
   if (!rawObj || typeof rawObj !== 'object') {
     throw new Error('올바른 JSON 객체가 아닙니다.');
   }
@@ -699,7 +700,8 @@ export function importCadSyncBundle(rawObj, db, generateNextCode) {
     throw new Error('banhee-cad-bundle-v1 형식의 도면 데이터(drawing)가 없습니다.');
   }
 
-  const defaultBuilding = (db.buildings && db.buildings[0] && db.buildings[0].name) || '본관';
+  const fallbackBld = (db.buildings && db.buildings[0] && db.buildings[0].name) || '본관';
+  const defaultBuilding = String(drwSrc.building || (options && options.defaultBuilding) || fallbackBld).trim() || fallbackBld;
   const floor = String(drwSrc.floor || 'B1').trim();
   const rawBounds = drwSrc.cadBounds && Number.isFinite(Number(drwSrc.cadBounds.viewMaxX))
     ? {
@@ -874,6 +876,7 @@ export function importCadSyncBundle(rawObj, db, generateNextCode) {
 
   const newDrawing = {
     id: `drw_cad_${Date.now()}`,
+    building: defaultBuilding,
     drawingRole: ['base_plan', 'mech_original', 'as_built'].includes(drwSrc.drawingRole)
       ? drwSrc.drawingRole
       : (pins.length === 0 ? 'base_plan' : 'mech_original'),

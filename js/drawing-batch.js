@@ -234,12 +234,15 @@ export function autoMergeBatchCandidates(queue) {
 
   for (const item of orderedSheets) {
     const sheetTag = item.drawingNo ? `${item.drawingNo} ${item.autoCategory}` : item.autoTitle;
+    const sheetBld = String(item.building || '').trim();
     for (const c of item.candidates) {
+      const bldKey = String(c.building || sheetBld || '').trim().toLowerCase();
       const tagKey = normalizeTagKey(c.drawingTag);
       const fallbackKey = !tagKey && c.name
         ? `${c.cat}|${(c.floor || '').toUpperCase()}|${c.name.replace(/\s+/g, '').toLowerCase()}`
         : '';
-      const key = tagKey ? `TAG:${tagKey}` : (fallbackKey ? `NAME:${fallbackKey}` : '');
+      const baseKey = tagKey ? `TAG:${tagKey}` : (fallbackKey ? `NAME:${fallbackKey}` : '');
+      const key = baseKey ? (bldKey ? `BLD:${bldKey}|${baseKey}` : baseKey) : '';
       if (!key) continue;
 
       const existing = masterByKey.get(key);
@@ -248,6 +251,7 @@ export function autoMergeBatchCandidates(queue) {
       } else if (existing.sheetUid !== item.uid) {
         // 다른 도면에서 동일 기호 발견 → 마스터 제원 보강 + 현재 시트는 위치 핀 연동 전용으로 전환
         const m = existing.cand;
+        if (!m.building && (c.building || sheetBld)) m.building = c.building || sheetBld;
         if (!m.maker && c.maker) m.maker = c.maker;
         if (!m.model && c.model) m.model = c.model;
         if ((!m.capacity || c.capacity.length > m.capacity.length) && c.capacity) m.capacity = c.capacity;
@@ -289,6 +293,8 @@ export class DrawingBatchController {
     showToast,
     openSettingsModal,
     findSimilarEquipment,
+    getDefaultBuildingName,
+    syncFacilityMetaFromBuilding,
     onRequestRender,
     onBatchCommitted
   }) {
@@ -298,6 +304,8 @@ export class DrawingBatchController {
     this.showToast = showToast;
     this.openSettingsModal = openSettingsModal;
     this.findSimilarEquipment = findSimilarEquipment;
+    this.getDefaultBuildingName = getDefaultBuildingName || null;
+    this.syncFacilityMetaFromBuilding = syncFacilityMetaFromBuilding || null;
     this.onRequestRender = onRequestRender;
     this.onBatchCommitted = onBatchCommitted;
 
@@ -311,6 +319,40 @@ export class DrawingBatchController {
     this.cadLayersExpanded = false;
     this.lastMergedCount = 0;
     this.uploadRole = 'auto'; // 'auto' | 'base_plan' | 'mech_original' | 'as_built'
+    this.uploadBuilding = ''; // '' -> 활성 건물 자동 추종 | '__auto__' -> 파일명 자동판별 | 특정 동 이름
+  }
+
+  getSiteBuildingNames() {
+    const db = this.getDB();
+    const set = new Set();
+    ((db && db.buildings) || []).forEach(b => { if (b && b.name) set.add(String(b.name).trim()); });
+    ((db && db.equipments) || []).forEach(e => { if (e && e.building) set.add(String(e.building).trim()); });
+    if (!set.size) set.add('본관');
+    return Array.from(set);
+  }
+
+  getFallbackBuildingName() {
+    const names = this.getSiteBuildingNames();
+    const preferred = this.getDefaultBuildingName ? String(this.getDefaultBuildingName() || '').trim() : '';
+    if (preferred && names.includes(preferred)) return preferred;
+    return names[0] || '본관';
+  }
+
+  getEffectiveUploadBuilding() {
+    const names = this.getSiteBuildingNames();
+    if (this.uploadBuilding === '__auto__') return '__auto__';
+    if (this.uploadBuilding && this.uploadBuilding.trim()) return this.uploadBuilding.trim();
+    return this.getFallbackBuildingName() || names[0] || '본관';
+  }
+
+  resolveBuildingForFile(fileName = '', extraText = '') {
+    const mode = this.getEffectiveUploadBuilding();
+    const names = this.getSiteBuildingNames();
+    if (mode === '__auto__') {
+      const meta = inferDrawingMetadata(fileName, extraText, names);
+      return meta.building || this.getFallbackBuildingName();
+    }
+    return mode;
   }
 
   getQueueCount() {
@@ -356,6 +398,8 @@ export class DrawingBatchController {
     item.includeMap = item.drawingRole === 'base_plan' || item.drawingRole === 'as_built' || (rel !== 'skip' && validType !== '표지·범례·기타' && validType !== '장비일람표');
 
     const rawEquips = item.drawingRole === 'base_plan' ? [] : (res.equipments || []);
+    const itemBuilding = (item.building || this.getFallbackBuildingName()).trim();
+    item.building = itemBuilding;
     item.candidates = rawEquips.map((eq, i) => ({
       ...eq,
       _cid: `cid_${item.uid}_${i}_${Math.random().toString(36).slice(2, 6)}`,
@@ -364,6 +408,7 @@ export class DrawingBatchController {
       _pinOnly: false,
       _mergedMasterCid: '',
       _mergedMasterLabel: '',
+      building: String(eq.building || itemBuilding).trim(),
       floor: eq.floor || (item.autoFloor !== '전체' ? item.autoFloor : 'B1'),
       location: eq.location || `${(eq.floor || (item.autoFloor !== '전체' ? item.autoFloor : 'B1'))} 기계실`,
       qty: Number(eq.qty) || 1,
@@ -386,11 +431,13 @@ export class DrawingBatchController {
     this.progress = { done: 0, total: files.length, text: `도면 ${files.length}건 불러오는 중...`, tone: '' };
     this.onRequestRender();
 
+    const siteBuildings = this.getSiteBuildingNames();
     let added = 0;
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       const ext = (file.name.split('.').pop() || '').toLowerCase();
-      const meta = inferDrawingMetadata(file.name);
+      const meta = inferDrawingMetadata(file.name, '', siteBuildings);
+      const chosenBuilding = this.resolveBuildingForFile(file.name);
       const chosenRole = this.uploadRole === 'auto' ? (meta.drawingRole || 'mech_original') : this.uploadRole;
       const isBasePlan = chosenRole === 'base_plan';
       const item = {
@@ -405,6 +452,7 @@ export class DrawingBatchController {
         cadEnabledLayers: null,
         cadRenderOpts: { smartFit: true, showTexts: true, monochromeWalls: false },
         cadRenderCache: null,
+        building: chosenBuilding,
         drawingNo: meta.drawingNo,
         autoTitle: meta.drawingTitle,
         autoFloor: meta.floor,
@@ -431,11 +479,14 @@ export class DrawingBatchController {
           item.cadEnabledLayers = new Set(parsed.defaultEnabledLayers);
           this.refreshItemCadRender(item);
 
-          // CAD 내부 문자로 사전 분류 정교화 (사용자가 명시적으로 역할을 고른 경우 유지)
+          // CAD 내부 문자로 사전 분류 정교화 (사용자가 명시적으로 건물·역할을 고른 경우 유지)
           const cadHint = parsed.texts.slice(0, 80).map(t => t.text).join(' ');
-          const refined = inferDrawingMetadata(file.name, cadHint);
+          const refined = inferDrawingMetadata(file.name, cadHint, siteBuildings);
           item.drawingNo = refined.drawingNo || item.drawingNo;
           item.autoFloor = refined.floor;
+          if (this.getEffectiveUploadBuilding() === '__auto__' && refined.building) {
+            item.building = refined.building;
+          }
           if (this.uploadRole === 'auto') {
             item.drawingRole = refined.drawingRole || item.drawingRole;
             item.autoCategory = item.drawingRole === 'base_plan' ? '건축 평면도' : refined.drawingType;
@@ -584,6 +635,9 @@ export class DrawingBatchController {
   }
 
   loadSimulationBatch() {
+    const simBuilding = this.getEffectiveUploadBuilding() === '__auto__'
+      ? this.getFallbackBuildingName()
+      : this.getEffectiveUploadBuilding();
     this.queue = SIM_BATCH_DRAWINGS.map((sim, idx) => {
       const uid = `dq_sim_${Date.now()}_${idx}`;
       const item = {
@@ -598,6 +652,7 @@ export class DrawingBatchController {
         cadEnabledLayers: null,
         cadRenderOpts: { smartFit: true, showTexts: true, monochromeWalls: false },
         cadRenderCache: null,
+        building: simBuilding,
         drawingNo: sim.analysis.drawingNo,
         autoTitle: sim.analysis.drawingTitle,
         autoFloor: sim.analysis.floor,
@@ -637,8 +692,9 @@ export class DrawingBatchController {
   async commitBatch(registerEquips) {
     const db = this.getDB();
     if (!db.drawings) db.drawings = [];
-    const building = (db.buildings && db.buildings[0] && db.buildings[0].name) || '본관';
-    ensureBuildingInSite(db, building);
+    const fallbackBuilding = this.getEffectiveUploadBuilding() === '__auto__'
+      ? this.getFallbackBuildingName()
+      : this.getEffectiveUploadBuilding();
 
     const cidToEquipId = new Map();
     const cidToEquipName = new Map();
@@ -649,9 +705,11 @@ export class DrawingBatchController {
       const allEntries = this.getAllCandidates();
       allEntries.forEach(({ cand: c, item }, idx) => {
         if (!c._selected || !String(c.name || '').trim()) return;
+        const eqBuilding = String(c.building || item.building || fallbackBuilding).trim() || fallbackBuilding;
+        ensureBuildingInSite(db, eqBuilding);
         const fl = (c.floor || (item.autoFloor !== '전체' ? item.autoFloor : 'B1')).trim();
         const cat = CAT_LABEL[c.cat] ? c.cat : 'ETC';
-        const newId = this.generateNextCode(building, fl, cat);
+        const newId = this.generateNextCode(eqBuilding, fl, cat);
         const sheetRef = item.drawingNo ? `${item.drawingNo} ${item.autoTitle}` : item.autoTitle;
         const autoInventorySpec = buildInventorySpecFromValues({
           cat,
@@ -675,7 +733,7 @@ export class DrawingBatchController {
         });
         const newEq = {
           id: newId,
-          building,
+          building: eqBuilding,
           floor: fl,
           cat,
           name: c.name.trim(),
@@ -768,8 +826,11 @@ export class DrawingBatchController {
         : (roleId === 'as_built'
           ? '현장 기준 실측 현황 도면으로 등록됨 · 현장 사진 및 변경 이력을 이어서 관리하세요.'
           : '설비 원도면 분석으로 생성됨 · 현장 실측 및 사진 대조 후 실측 현황 도면으로 전환하세요.');
+      const drwBuilding = String(item.building || fallbackBuilding).trim() || fallbackBuilding;
+      ensureBuildingInSite(db, drwBuilding);
       const newDrw = {
         id: `drw_${Date.now()}_${dIdx}`,
+        building: drwBuilding,
         drawingRole: roleId,
         drawingNo: item.drawingNo || '',
         title: item.autoTitle || item.fileName.replace(/\.[^.]+$/, ''),
@@ -813,6 +874,7 @@ export class DrawingBatchController {
     this.lastMergedCount = 0;
 
     await this.persistDB();
+    if (this.syncFacilityMetaFromBuilding) this.syncFacilityMetaFromBuilding();
     this.showToast(`일괄 등록 완료: 장비 ${createdEquipCount}대, 현황 도면 ${createdDrawings.length}장 생성됨!`);
     this.onBatchCommitted(firstDrw);
   }
@@ -851,17 +913,35 @@ export class DrawingBatchController {
     ];
     const activeRoleMeta = uploadRoleOptions.find(o => o.id === this.uploadRole) || uploadRoleOptions[0];
     const readyBaseCount = this.queue.filter(q => q.drawingRole === 'base_plan' && q.drawingFile).length;
+    const siteBuildings = this.getSiteBuildingNames();
+    const effUploadBld = this.getEffectiveUploadBuilding();
+    const isCustomBld = effUploadBld !== '__auto__' && !siteBuildings.includes(effUploadBld);
 
     // --- 1. 일괄 업로드 존 ---
     const uploadCardHtml = `
       <div class="card">
         <h2 class="section-title">
-          <span>도면 일괄 업로드 &amp; 성격 구분 (기반 도면 · 설비 원도면 · 현황 도면)</span>
+          <span>도면 일괄 업로드 &amp; 건물(동)·성격 구분</span>
           <span class="badge badge-primary">DWG · DXF · PDF · 이미지</span>
         </h2>
 
         <div class="upload-role-bar">
-          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+            <span style="font-size:12.5px;font-weight:700;color:var(--text);">대상 건물 (동):</span>
+            <select id="batchUploadBuilding" class="select" style="width:auto;min-width:165px;font-weight:700;">
+              ${siteBuildings.map(bn => `<option value="${escapeHtml(bn)}" ${effUploadBld === bn ? 'selected' : ''}>${escapeHtml(bn)}</option>`).join('')}
+              ${isCustomBld ? `<option value="${escapeHtml(effUploadBld)}" selected>${escapeHtml(effUploadBld)} (새 동)</option>` : ''}
+              <option value="__auto__" ${effUploadBld === '__auto__' ? 'selected' : ''}>파일명·도면명 자동 판별 (기본: ${escapeHtml(this.getFallbackBuildingName())})</option>
+            </select>
+            <div style="display:flex;gap:5px;align-items:center;">
+              <input id="batchCustomBuildingInput" class="input" style="width:130px;padding:6px 9px;font-size:12.5px;" placeholder="새 동 직접 입력">
+              <button type="button" class="btn btn-secondary btn-xs" id="btnBatchUseCustomBuilding">적용</button>
+            </div>
+            ${this.queue.length > 0 && effUploadBld !== '__auto__' ? `
+              <button type="button" class="btn btn-ok-soft btn-xs" id="btnApplyBldToQueue">대기열 전체 [${escapeHtml(effUploadBld)}]로 일괄 지정 (${this.queue.length}장)</button>
+            ` : ''}
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;padding-top:8px;border-top:1px dashed #cbd5e1;">
             <span style="font-size:12.5px;font-weight:700;color:var(--text);">올릴 도면의 성격:</span>
             <div class="seg-tabs" role="tablist">
               ${uploadRoleOptions.map(opt => `
@@ -949,6 +1029,7 @@ export class DrawingBatchController {
                 <div class="batch-q-item ${isAct ? 'active' : ''} ${item.relevance === 'skip' ? 'is-skip' : ''}" data-qselect="${escapeHtml(item.uid)}">
                   <div class="batch-q-top">
                     <div style="display:flex;gap:5px;flex-wrap:wrap;align-items:center;">
+                      <span class="badge badge-ok">${escapeHtml(item.building || this.getFallbackBuildingName())}</span>
                       <span class="badge ${roleInfo.badgeClass}">${escapeHtml(roleInfo.short)}</span>
                       ${stBadge}
                       ${item.drawingNo ? `<span class="equip-code">${escapeHtml(item.drawingNo)}</span>` : ''}
@@ -1066,8 +1147,11 @@ export class DrawingBatchController {
                       <input class="input" data-cand-field="name" data-uid="${escapeHtml(item.uid)}" data-local-idx="${localIdx}" value="${escapeHtml(c.name)}">
                     </div>
                     <div class="field">
-                      <label>층</label>
-                      <input class="input" data-cand-field="floor" data-uid="${escapeHtml(item.uid)}" data-local-idx="${localIdx}" value="${escapeHtml(c.floor || 'B1')}">
+                      <label>건물 (동) / 층</label>
+                      <div style="display:flex;gap:6px;">
+                        <input class="input" list="buildingSuggestions" style="flex:1;min-width:78px;" data-cand-field="building" data-uid="${escapeHtml(item.uid)}" data-local-idx="${localIdx}" value="${escapeHtml(c.building || item.building || this.getFallbackBuildingName())}" placeholder="건물(동)">
+                        <input class="input" list="floorSuggestions" style="width:74px;" data-cand-field="floor" data-uid="${escapeHtml(item.uid)}" data-local-idx="${localIdx}" value="${escapeHtml(c.floor || 'B1')}" placeholder="층">
+                      </div>
                     </div>
                     <div class="field">
                       <label>설치 위치</label>
@@ -1193,10 +1277,14 @@ export class DrawingBatchController {
         ? `<div class="drive-status-box" style="margin-bottom:10px;font-size:12px;"><strong>AI 요약:</strong> ${escapeHtml(item.analysis.summary)}</div>`
         : ''}
       <div class="form-grid">
-        <div class="field full">
-          <label>도면 성격 (기반 도면 · 설비 원도면 · 실측 현황 도면)</label>
+        <div class="field">
+          <label>소속 건물 (동) <span style="font-weight:400;color:var(--text-muted);">(장비 일괄 반영)</span></label>
+          <input id="qEditBuilding" class="input" list="buildingSuggestions" value="${escapeHtml(item.building || this.getFallbackBuildingName())}" placeholder="예: 생활관동, 본관">
+        </div>
+        <div class="field">
+          <label>도면 성격 구분</label>
           <select id="qEditRole" class="select">
-            ${Object.values(DRAWING_ROLES).map(r => `<option value="${r.id}" ${(item.drawingRole || 'mech_original') === r.id ? 'selected' : ''}>${escapeHtml(r.label)} — ${escapeHtml(r.desc)}</option>`).join('')}
+            ${Object.values(DRAWING_ROLES).map(r => `<option value="${r.id}" ${(item.drawingRole || 'mech_original') === r.id ? 'selected' : ''}>${escapeHtml(r.label)}</option>`).join('')}
           </select>
         </div>
         <div class="field">
@@ -1237,6 +1325,43 @@ export class DrawingBatchController {
     document.getElementById('batchCadInput').addEventListener('change', onPickFiles);
     document.getElementById('batchDocInput').addEventListener('change', onPickFiles);
     document.getElementById('batchCameraInput').addEventListener('change', onPickFiles);
+
+    // Target Building selector & custom input & apply-to-queue
+    const uploadBldSel = document.getElementById('batchUploadBuilding');
+    if (uploadBldSel) {
+      uploadBldSel.addEventListener('change', () => {
+        this.uploadBuilding = uploadBldSel.value;
+        this.onRequestRender();
+      });
+    }
+    const btnCustomBld = document.getElementById('btnBatchUseCustomBuilding');
+    if (btnCustomBld) {
+      btnCustomBld.addEventListener('click', () => {
+        const inp = document.getElementById('batchCustomBuildingInput');
+        const val = String(inp && inp.value || '').trim();
+        if (!val) {
+          this.showToast('적용할 건물(동) 이름을 입력해 주세요.');
+          return;
+        }
+        this.uploadBuilding = val;
+        this.showToast(`대상 건물을 [${val}]으로 지정했습니다.`);
+        this.onRequestRender();
+      });
+    }
+    const btnApplyBldAll = document.getElementById('btnApplyBldToQueue');
+    if (btnApplyBldAll) {
+      btnApplyBldAll.addEventListener('click', () => {
+        const bld = this.getEffectiveUploadBuilding();
+        if (!bld || bld === '__auto__') return;
+        this.queue.forEach(item => {
+          item.building = bld;
+          (item.candidates || []).forEach(c => { c.building = bld; });
+        });
+        autoMergeBatchCandidates(this.queue);
+        this.showToast(`대기열 도면 ${this.queue.length}장과 추출 장비 전체를 [${bld}]으로 지정했습니다.`);
+        this.onRequestRender();
+      });
+    }
 
     // Upload role selector pills
     pane.querySelectorAll('[data-upload-role]').forEach(btn => {
@@ -1359,6 +1484,17 @@ export class DrawingBatchController {
       bindMeta('qEditCategory', 'autoCategory', true);
       bindMeta('qEditSystem', 'autoSystem', true);
 
+      const bldEditInp = document.getElementById('qEditBuilding');
+      if (bldEditInp) {
+        bldEditInp.addEventListener('change', () => {
+          const nextBld = bldEditInp.value.trim() || this.getFallbackBuildingName();
+          activeItem.building = nextBld;
+          (activeItem.candidates || []).forEach(c => { c.building = nextBld; });
+          autoMergeBatchCandidates(this.queue);
+          this.onRequestRender();
+        });
+      }
+
       const roleSel = document.getElementById('qEditRole');
       if (roleSel) {
         roleSel.addEventListener('change', () => {
@@ -1469,6 +1605,7 @@ export class DrawingBatchController {
           drawingTag: '신규',
           cat: 'PMP',
           name: '',
+          building: targetItem.building || this.getFallbackBuildingName(),
           floor: fl,
           location: `${fl} 기계실`,
           maker: '',

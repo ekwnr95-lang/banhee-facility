@@ -201,6 +201,7 @@ export function normalizeDrawingObj(raw) {
   const clamp = (v, min, max) => Math.max(min, Math.min(max, Number(v) || 0));
   return {
     id: String(raw.id),
+    building: String(raw.building || '').trim(),
     drawingRole: inferFallbackDrawingRole(raw),
     drawingNo: String(raw.drawingNo || '').trim(),
     title: String(raw.title || '기계설비 현황 도면').trim(),
@@ -282,6 +283,7 @@ export function createSeedDrawings() {
   return [
     {
       id: 'drw_seed_b1',
+      building: '본관',
       drawingRole: 'as_built',
       title: 'B1 기계실·열원실 현황 도면 (예시)',
       floor: 'B1',

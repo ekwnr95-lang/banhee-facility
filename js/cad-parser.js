@@ -1359,11 +1359,38 @@ export function extractCandidatesOfflineFromCad(parsedCad, enabledLayersSet, pro
 }
 
 /**
- * 파일명 및 도면 내 문자 힌트로부터 도면번호·층·유형·계통·관련도를 즉시 사전 분류합니다.
+ * 파일명·도면 문자에서 현장에 등록된 건물(동) 명칭을 자동 추론합니다.
+ * 예: "생활관동_B1_평면도.dwg" 또는 "생활관_장비일람표.pdf" → 등록된 "생활관동" 매칭
  */
-export function inferDrawingMetadata(fileName = '', extraText = '') {
+export function inferBuildingFromText(text = '', knownBuildings = []) {
+  const hay = String(text || '').replace(/\s+/g, '').toLowerCase();
+  if (!hay || !Array.isArray(knownBuildings) || !knownBuildings.length) return '';
+  const candidates = knownBuildings
+    .map(b => String(typeof b === 'string' ? b : (b && b.name) || '').trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+
+  for (const name of candidates) {
+    const clean = name.replace(/\s+/g, '').toLowerCase();
+    if (clean && hay.includes(clean)) return name;
+  }
+  for (const name of candidates) {
+    const clean = name.replace(/\s+/g, '').toLowerCase();
+    if (clean.endsWith('동') && clean.length >= 3) {
+      const stem = clean.slice(0, -1);
+      if (hay.includes(stem)) return name;
+    }
+  }
+  return '';
+}
+
+/**
+ * 파일명 및 도면 내 문자 힌트로부터 도면번호·건물(동)·층·유형·계통·관련도를 즉시 사전 분류합니다.
+ */
+export function inferDrawingMetadata(fileName = '', extraText = '', knownBuildings = []) {
   const base = String(fileName || '').replace(/\.[^.]+$/, '').trim();
   const hay = `${base} ${extraText || ''}`;
+  const building = inferBuildingFromText(hay, knownBuildings);
 
   const noMatch = /(?:^|[^A-Z0-9])([A-Z]{1,3}[- ]\d{2,4}[A-Z]?)(?=$|[^A-Z0-9])/.exec(base.toUpperCase());
   const drawingNo = noMatch ? noMatch[1].replace(/\s+/g, '-') : '';
@@ -1422,6 +1449,7 @@ export function inferDrawingMetadata(fileName = '', extraText = '') {
   }
 
   return {
+    building,
     drawingNo,
     drawingTitle: base || '새 기계설비 도면',
     floor,

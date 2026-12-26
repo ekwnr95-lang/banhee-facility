@@ -100,17 +100,23 @@ export class BuildingDrawingController {
       showToast,
       openSettingsModal,
       findSimilarEquipment: cand => this.findSimilarEquipment(cand),
+      getDefaultBuildingName: () => this.getActiveBuildingItem().name,
+      syncFacilityMetaFromBuilding: () => this.syncFacilityMetaFromBuilding(),
       onRequestRender: () => this.render(),
       onBatchCommitted: firstDrw => {
         if (firstDrw) {
           this.selectedDrawingId = firstDrw.id;
           this.selectedPinId = (firstDrw.pins && firstDrw.pins[0]) ? firstDrw.pins[0].id : null;
+          if (this.mapBuildingFilter && firstDrw.building && this.mapBuildingFilter !== firstDrw.building) {
+            this.mapBuildingFilter = firstDrw.building;
+          }
         }
         this.setSubTab('map');
       }
     });
 
     this.selectedDrawingId = null;
+    this.mapBuildingFilter = '';
     this.selectedPinId = null;
     this.mapTool = 'select'; // 'select' | 'pan' | 'measure' | 'add_equip' | 'add_memo' | 'add_room' | 'add_pipe'
     this.pipeStartPt = null;
@@ -180,15 +186,27 @@ export class BuildingDrawingController {
     this.render();
   }
 
-  getActiveDrawing() {
+  getActiveDrawing(filteredList = null) {
     const db = this.getDB();
-    if (!db.drawings || !db.drawings.length) return null;
-    let found = db.drawings.find(d => d.id === this.selectedDrawingId);
+    const list = Array.isArray(filteredList) ? filteredList : (db.drawings || []);
+    if (!list.length) return null;
+    let found = list.find(d => d.id === this.selectedDrawingId);
     if (!found) {
-      found = db.drawings[0];
+      found = list[0];
       this.selectedDrawingId = found.id;
     }
     return found;
+  }
+
+  getMapTargetBuilding(fileName = '') {
+    const db = this.getDB();
+    const siteBuildings = (db.buildings || []).map(b => b.name).filter(Boolean);
+    if (this.mapBuildingFilter) return this.mapBuildingFilter;
+    if (fileName) {
+      const inferred = inferDrawingMetadata(fileName, '', siteBuildings).building;
+      if (inferred) return inferred;
+    }
+    return this.getActiveBuildingItem().name || siteBuildings[0] || '본관';
   }
 
   getEquipmentPhotos(eq) {
@@ -614,6 +632,9 @@ export class BuildingDrawingController {
             if (linkedCount > 0 && fallbackBld) {
               site.equipments.forEach(e => { if (e.building === b.name) e.building = fallbackBld.name; });
             }
+            if (fallbackBld) {
+              (site.drawings || []).forEach(d => { if (d.building === b.name) d.building = fallbackBld.name; });
+            }
             site.buildings = site.buildings.filter(x => x.id !== b.id);
             this.selectedBuildingId = site.buildings[0] ? site.buildings[0].id : null;
             syncSiteDerivedMeta(site);
@@ -682,6 +703,7 @@ export class BuildingDrawingController {
         });
         if (b.name && b.name !== oldName) {
           site.equipments.forEach(e => { if (e.building === oldName) e.building = b.name; });
+          (site.drawings || []).forEach(d => { if (d.building === oldName) d.building = b.name; });
         }
         syncSiteDerivedMeta(site);
         this.syncFacilityMetaFromBuilding();
@@ -703,6 +725,7 @@ export class BuildingDrawingController {
       if (!b.name) b.name = oldName || '본관';
       if (b.name !== oldName) {
         site.equipments.forEach(e => { if (e.building === oldName) e.building = b.name; });
+        (site.drawings || []).forEach(d => { if (d.building === oldName) d.building = b.name; });
       }
       syncSiteDerivedMeta(site);
       this.syncFacilityMetaFromBuilding();
@@ -734,24 +757,42 @@ export class BuildingDrawingController {
   // =========================================================================
   renderAsBuiltMapPane(pane) {
     const db = this.getDB();
-    const drawings = db.drawings || [];
-    const drw = this.getActiveDrawing();
+    const allDrawings = db.drawings || [];
+    const bldNames = Array.from(new Set([
+      ...((db.buildings || []).map(b => b.name).filter(Boolean)),
+      ...allDrawings.map(d => d.building).filter(Boolean)
+    ]));
+    if (this.mapBuildingFilter && !bldNames.includes(this.mapBuildingFilter)) {
+      this.mapBuildingFilter = '';
+    }
+    const drawings = this.mapBuildingFilter
+      ? allDrawings.filter(d => (d.building || '') === this.mapBuildingFilter)
+      : allDrawings;
+    const drw = this.getActiveDrawing(drawings);
+    const activeTargetBld = this.getMapTargetBuilding();
 
     const selectorHtml = `
       <div class="card no-print" style="margin-bottom:14px;padding:12px 14px;">
         <div class="map-topbar">
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex:1;min-width:220px;">
+            <select id="mapBuildingFilter" class="select" style="width:auto;min-width:132px;font-weight:700;" aria-label="도면 건물(동) 선택">
+              <option value="" ${this.mapBuildingFilter === '' ? 'selected' : ''}>전체 동 (${allDrawings.length}장)</option>
+              ${bldNames.map(bn => {
+                const cnt = allDrawings.filter(d => d.building === bn).length;
+                return `<option value="${escapeHtml(bn)}" ${this.mapBuildingFilter === bn ? 'selected' : ''}>${escapeHtml(bn)} (${cnt}장)</option>`;
+              }).join('')}
+            </select>
             <select id="selectActiveDrawing" class="select" style="flex:1;min-width:210px;">
               ${drawings.length
                 ? drawings.map(d => {
                     const rInfo = DRAWING_ROLES[d.drawingRole] || DRAWING_ROLES.as_built;
-                    const metaTag = [rInfo.short, d.floor, d.drawingNo].filter(Boolean).join(' · ');
+                    const metaTag = [d.building || '동미지정', rInfo.short, d.floor, d.drawingNo].filter(Boolean).join(' · ');
                     return `<option value="${escapeHtml(d.id)}" ${drw && drw.id === d.id ? 'selected' : ''}>[${escapeHtml(metaTag)}] ${escapeHtml(d.title)} (${(d.pins || []).length}핀)</option>`;
                   }).join('')
-                : '<option value="">등록된 도면 없음</option>'}
+                : `<option value="">${this.mapBuildingFilter ? `[${escapeHtml(this.mapBuildingFilter)}] 등록된 도면 없음` : '등록된 도면 없음'}</option>`}
             </select>
-            <label class="btn btn-primary btn-sm" style="cursor:pointer;" title="건축 평면도(PDF·사진·DWG·DXF)를 장비 추출 없이 바로 기반 도면으로 올립니다">
-              <span>+ 기반 도면 올리기</span>
+            <label class="btn btn-primary btn-sm" style="cursor:pointer;" title="[${escapeHtml(activeTargetBld)}] 기반 도면으로 바로 올립니다">
+              <span>+ [${escapeHtml(activeTargetBld)}] 기반 도면 올리기</span>
               <input type="file" id="directBasePlanInput" accept="image/*,application/pdf,.dwg,.dxf" style="display:none;">
             </label>
             <button type="button" class="btn btn-soft btn-sm" id="btnNewBlankDrawing">+ 빈 현황 도면</button>
@@ -800,10 +841,14 @@ export class BuildingDrawingController {
       { id: 'original', label: '기반 도면 원본 + 핀' }
     ];
 
-    const unplacedEquips = db.equipments;
-    const equipOptHtml = unplacedEquips.map(e =>
-      `<option value="${escapeHtml(e.id)}">${escapeHtml(e.id)} · ${escapeHtml(e.name)}</option>`
-    ).join('');
+    const unplacedEquips = db.equipments || [];
+    const sameBldEquips = drw.building ? unplacedEquips.filter(e => e.building === drw.building) : [];
+    const otherBldEquips = drw.building ? unplacedEquips.filter(e => e.building !== drw.building) : unplacedEquips;
+    const fmtEquipOpt = e => `<option value="${escapeHtml(e.id)}">${escapeHtml(e.id)} · ${escapeHtml(e.name)}</option>`;
+    const equipOptHtml = (drw.building && sameBldEquips.length)
+      ? `<optgroup label="${escapeHtml(drw.building)} 소속 장비 (${sameBldEquips.length}대)">${sameBldEquips.map(fmtEquipOpt).join('')}</optgroup>` +
+        (otherBldEquips.length ? `<optgroup label="다른 동 장비 (${otherBldEquips.length}대)">${otherBldEquips.map(fmtEquipOpt).join('')}</optgroup>` : '')
+      : unplacedEquips.map(fmtEquipOpt).join('');
 
     const selectedPin = (drw.pins || []).find(p => p.id === this.selectedPinId) || null;
     const selectedEq = (selectedPin && selectedPin.equipId)
@@ -845,13 +890,14 @@ export class BuildingDrawingController {
 
       <div class="asbuilt-print-area">
         <div class="asbuilt-print-header only-print">
-          <h2>[${escapeHtml(roleInfo.short)}] ${escapeHtml(db.name || db.facilityMeta.facilityName)} · ${escapeHtml(drw.title)} [${escapeHtml(drw.floor)}]</h2>
+          <h2>[${escapeHtml(roleInfo.short)}] ${escapeHtml(db.name || db.facilityMeta.facilityName)}${drw.building ? ` · ${escapeHtml(drw.building)}` : ''} · ${escapeHtml(drw.title)} [${escapeHtml(drw.floor)}]</h2>
           <div>작성일: ${dateISO(0)} · 유지관리자: ${escapeHtml(db.managerName || db.facilityMeta.inspector)} · 현장 실측 확인: ${verifiedCount}/${totalPins} · ${escapeHtml(scaleBadgeText)}</div>
         </div>
 
         <div class="card no-print" style="margin-bottom:14px;padding:12px 14px;">
           <div class="drawing-role-bar ${drw.drawingRole === 'as_built' ? 'is-live' : (drw.drawingRole === 'base_plan' ? 'is-base' : 'is-orig')}">
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;flex:1;min-width:220px;">
+              <span class="badge badge-ok">${escapeHtml(drw.building || '건물 미지정')}</span>
               <span class="badge ${roleInfo.badgeClass}">${escapeHtml(roleInfo.label)}</span>
               <span style="font-size:12.5px;color:var(--text-sub);">
                 ${drw.drawingRole === 'base_plan'
@@ -1171,11 +1217,17 @@ export class BuildingDrawingController {
     if (!pin) {
       return `
         <h3 class="section-title">도면 정보 · 구역/계통 편집</h3>
-        <div class="field" style="margin-bottom:10px;">
-          <label>도면 성격 구분</label>
-          <select id="editDrwRole" class="select">
-            ${Object.values(DRAWING_ROLES).map(r => `<option value="${r.id}" ${(drw.drawingRole || 'as_built') === r.id ? 'selected' : ''}>${escapeHtml(r.label)}</option>`).join('')}
-          </select>
+        <div class="form-grid" style="margin-bottom:10px;">
+          <div class="field">
+            <label>소속 건물 (동)</label>
+            <input id="editDrwBuilding" class="input" list="buildingSuggestions" value="${escapeHtml(drw.building || '')}" placeholder="예: 생활관동, 본관">
+          </div>
+          <div class="field">
+            <label>도면 성격 구분</label>
+            <select id="editDrwRole" class="select">
+              ${Object.values(DRAWING_ROLES).map(r => `<option value="${r.id}" ${(drw.drawingRole || 'as_built') === r.id ? 'selected' : ''}>${escapeHtml(r.label)}</option>`).join('')}
+            </select>
+          </div>
         </div>
         <div class="field" style="margin-bottom:10px;">
           <label>도면 제목</label>
@@ -1315,6 +1367,17 @@ export class BuildingDrawingController {
   }
 
   bindMapTopBarOnly(pane) {
+    const mapBldSel = document.getElementById('mapBuildingFilter');
+    if (mapBldSel) {
+      mapBldSel.addEventListener('change', () => {
+        this.mapBuildingFilter = mapBldSel.value;
+        this.selectedDrawingId = null;
+        this.selectedPinId = null;
+        this.resetViewport();
+        this.render();
+      });
+    }
+
     const goExtract = document.getElementById('btnGoExtractTab');
     if (goExtract) goExtract.addEventListener('click', () => this.setSubTab('extract'));
 
@@ -1327,7 +1390,9 @@ export class BuildingDrawingController {
         try {
           const db = this.getDB();
           if (!Array.isArray(db.drawings)) db.drawings = [];
-          const meta = inferDrawingMetadata(file.name);
+          const targetBld = this.getMapTargetBuilding(file.name);
+          ensureBuildingInSite(db, targetBld);
+          const meta = inferDrawingMetadata(file.name, '', (db.buildings || []).map(b => b.name));
           let baseImageUrl = '';
           let cadBounds = null;
           let cadLayerImages = null;
@@ -1350,6 +1415,7 @@ export class BuildingDrawingController {
           }
           const newDrw = {
             id: 'drw_base_' + Date.now(),
+            building: targetBld,
             drawingRole: 'base_plan',
             drawingNo: meta.drawingNo || '',
             title: meta.drawingTitle || file.name.replace(/\.[^.]+$/, ''),
@@ -1363,7 +1429,7 @@ export class BuildingDrawingController {
             cadLayerImages,
             layerVis: { bg: true, cadArch: true, cadEquip: true, cadAnnot: false, rooms: true, pipes: true, pins: true, dims: true, grid: true },
             viewMode: 'original',
-            summary: '바탕 건축 평면도(기반 도면)로 등록됨 · [+ 장비 핀]으로 설비를 배치하고 현장 사진을 연동해 현황 도면으로 업데이트하세요.',
+            summary: `[${targetBld}] 바탕 건축 평면도(기반 도면)로 등록됨 · [+ 장비 핀]으로 설비를 배치하고 현장 사진을 연동해 현황 도면으로 업데이트하세요.`,
             rooms: [],
             pipes: [],
             pins: [],
@@ -1375,7 +1441,7 @@ export class BuildingDrawingController {
           this.selectedPinId = null;
           this.resetViewport();
           await this.persistDB();
-          this.showToast(`기반 도면 "${newDrw.title}"을 등록했습니다. 이제 장비 핀을 배치해 보세요.`);
+          this.showToast(`[${targetBld}] 기반 도면 "${newDrw.title}"을 등록했습니다. 이제 장비 핀을 배치해 보세요.`);
           this.render();
         } catch (err) {
           this.showToast(`기반 도면 등록 실패: ${err && err.message ? err.message : '파일을 읽지 못했습니다.'}`);
@@ -1393,7 +1459,9 @@ export class BuildingDrawingController {
           const text = await file.text();
           const parsed = JSON.parse(text);
           const db = this.getDB();
-          const res = importCadSyncBundle(parsed, db, this.generateNextCode);
+          const targetBld = this.getMapTargetBuilding(file.name);
+          const res = importCadSyncBundle(parsed, db, this.generateNextCode, { defaultBuilding: targetBld });
+          ensureBuildingInSite(db, res.drawing.building || targetBld);
           (db.equipments || []).forEach(e => ensureBuildingInSite(db, e.building));
           this.selectedDrawingId = res.drawing.id;
           this.selectedPinId = (res.drawing.pins && res.drawing.pins[0]) ? res.drawing.pins[0].id : null;
@@ -1413,16 +1481,19 @@ export class BuildingDrawingController {
       newBlank.addEventListener('click', async () => {
         const db = this.getDB();
         if (!db.drawings) db.drawings = [];
+        const targetBld = this.getMapTargetBuilding();
+        ensureBuildingInSite(db, targetBld);
         const newDrw = {
           id: 'drw_' + Date.now(),
+          building: targetBld,
           drawingRole: 'as_built',
-          title: `기계실 현황 도면 #${db.drawings.length + 1}`,
+          title: `${targetBld} 기계실 현황 도면 #${db.drawings.length + 1}`,
           floor: 'B1',
           drawingType: '평면도',
           sourceFileName: '',
           baseImageUrl: '',
           viewMode: 'reconstructed',
-          summary: '직접 작성 중인 실무자 현황 도면',
+          summary: `[${targetBld}] 직접 작성 중인 실무자 현황 도면`,
           rooms: [{ id: 'rm_' + Date.now(), name: 'B1 기계실', x: 6, y: 10, w: 88, h: 78, color: '#eff6ff' }],
           pipes: [],
           pins: [],
@@ -1434,7 +1505,7 @@ export class BuildingDrawingController {
         this.selectedPinId = null;
         this.resetViewport();
         await this.persistDB();
-        this.showToast('새 빈 현황 도면을 만들었습니다.');
+        this.showToast(`[${targetBld}] 새 빈 현황 도면을 만들었습니다.`);
         this.render();
       });
     }
@@ -2030,12 +2101,18 @@ export class BuildingDrawingController {
     const btnSaveDrwMeta = document.getElementById('btnSaveDrwMeta');
     if (btnSaveDrwMeta) {
       btnSaveDrwMeta.addEventListener('click', async () => {
+        const bldEl = document.getElementById('editDrwBuilding');
+        if (bldEl) {
+          drw.building = bldEl.value.trim();
+          if (drw.building) ensureBuildingInSite(this.getDB(), drw.building);
+        }
         const roleEl = document.getElementById('editDrwRole');
         if (roleEl && DRAWING_ROLES[roleEl.value]) drw.drawingRole = roleEl.value;
         drw.title = document.getElementById('editDrwTitle').value.trim() || drw.title;
         drw.summary = document.getElementById('editDrwSummary').value.trim();
         drw.updatedAt = new Date().toISOString();
         await this.persistDB();
+        this.syncFacilityMetaFromBuilding();
         this.showToast('도면 정보를 저장했습니다.');
         this.render();
       });
