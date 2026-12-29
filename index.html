@@ -10,11 +10,11 @@
   <meta name="apple-mobile-web-app-title" content="반희설비">
   <meta name="description" content="반희설비 · 기계설비유지관리자 전용 오프라인 PWA · 명판 AI 스캔 · 건축물·DWG 도면 · 법정 서식 출력 · Google Drive DB 동기화">
   <title>반희설비 · 기계설비 유지관리 PWA</title>
-  <link rel="manifest" href="./manifest.webmanifest?v=1.9.1">
+  <link rel="manifest" href="./manifest.webmanifest?v=1.9.4">
   <link rel="icon" type="image/png" sizes="64x64" href="./icons/favicon-64.png?v=1.1.0">
   <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png?v=1.1.0">
   <link rel="apple-touch-icon" sizes="180x180" href="./icons/apple-touch-icon.png?v=1.1.0">
-  <link rel="stylesheet" href="./css/styles.css?v=1.9.1">
+  <link rel="stylesheet" href="./css/styles.css?v=1.9.4">
 </head>
 <body>
 <div class="app-shell">
@@ -161,6 +161,8 @@
 
       <div id="dashboardLawTipBar" class="law-tip-bar no-print"></div>
 
+      <div id="dashboardDupBanner" class="dup-code-alert-bar no-print" style="display:none;"></div>
+
       <div id="kpiFilterNotice" class="filter-pill-bar" style="display:none;"></div>
 
       <div class="toolbar">
@@ -213,11 +215,12 @@
               <span>1단계 · 위치 · 설비 분류 &amp; 장비번호 생성</span>
               <span class="badge badge-primary">위치접두사 + 고유번호(분류-순번)</span>
             </h2>
-            <div class="code-preview-box">
-              <div>
-                <div style="font-size:11.5px; color:var(--text-sub); font-weight:600;">자동 부여될 장비번호 (분류-순번은 현장 전체 고유번호)</div>
+            <div class="code-preview-box" id="genCodePreviewBox">
+              <div style="flex:1;min-width:0;">
+                <div style="font-size:11.5px; color:var(--text-sub); font-weight:600;">부여될 장비번호 (분류-순번은 현장 전체 고유번호 · 직접 선택 가능)</div>
                 <div class="code-preview-val" id="genCodePreview">본관-B1-PMP-02</div>
-                <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">※ <code>CRAC-01</code>, <code>PMP-01</code>, <code>HX-01</code> 등은 현장 전체 고유번호이며, 앞의 <strong>건물-층</strong>은 위치 식별용 접두사입니다.</div>
+                <div style="font-size:11px; color:var(--text-muted); margin-top:2px;">※ <code>CRAC-01</code>, <code>PMP-01</code>, <code>HX-01</code> 등의 번호(01, 02, 03...)를 직접 선택할 수 있습니다. 겹치는 번호도 등록 후 수동 정리할 수 있도록 빨간색 경고로 표시됩니다.</div>
+                <div id="genCodeDupWarn" class="code-dup-warn" style="display:none;"></div>
               </div>
               <span class="badge badge-ok" id="genCodeCoreBadge">고유번호 PMP-02</span>
             </div>
@@ -243,9 +246,21 @@
                   <option value="PH"></option>
                 </datalist>
               </div>
-              <div class="field full">
+              <div class="field">
                 <label for="regCat">설비 분류 (기계설비 유지관리기준 별표 1)</label>
                 <select id="regCat" class="select"></select>
+              </div>
+              <div class="field">
+                <label for="regSeq">장비 번호 (01, 02, 03...)</label>
+                <div class="seq-picker-row">
+                  <select id="regSeq" class="select" aria-label="장비 순번 선택">
+                    <option value="">자동 (다음 번호)</option>
+                  </select>
+                  <input id="regSeqCustom" class="input seq-custom-input" type="number" min="1" max="9999" placeholder="번호 입력" style="display:none;" aria-label="장비 순번 직접 입력">
+                </div>
+                <span class="field-hint">도면 교체·수동 정리 시 기존 번호(예: 01)를 직접 고를 수 있습니다.</span>
+              </div>
+              <div class="field full">
                 <div id="regCategoryTipBox" class="inline-law-tip"></div>
               </div>
               <div class="field full">
@@ -437,8 +452,22 @@
         <div id="reportSamplePlanBody" style="margin-top:12px;"></div>
       </details>
 
-      <div class="a4-wrap">
-        <div id="reportSheet" class="report-pages"></div>
+      <div id="reportViewBar" class="report-view-bar no-print">
+        <div class="report-view-modes">
+          <button type="button" class="btn btn-secondary btn-xs" data-sheet-zoom="fit">화면 맞춤 (한눈에)</button>
+          <button type="button" class="btn btn-secondary btn-xs" data-sheet-zoom="full">원본 드래그 (100%)</button>
+        </div>
+        <div class="report-view-zoom">
+          <button type="button" class="btn btn-secondary btn-xs" data-zoom-step="-0.15" aria-label="축소">−</button>
+          <span class="report-zoom-readout" data-zoom-readout>100%</span>
+          <button type="button" class="btn btn-secondary btn-xs" data-zoom-step="0.15" aria-label="확대">+</button>
+        </div>
+      </div>
+
+      <div class="a4-wrap" id="reportA4Wrap">
+        <div id="reportScaleStage" class="a4-scale-stage">
+          <div id="reportSheet" class="report-pages"></div>
+        </div>
       </div>
     </section>
   </main>
@@ -958,6 +987,49 @@
     </div>
   </div>
 </div>
+
+<datalist id="banheeUnitPresets">
+  <option value="kW">
+  <option value="W">
+  <option value="HP">
+  <option value="RT">
+  <option value="USRT">
+  <option value="kcal/h">
+  <option value="kW / A">
+  <option value="㎥/h">
+  <option value="CMH">
+  <option value="CMM">
+  <option value="L/s">
+  <option value="LPM">
+  <option value="㎥/min">
+  <option value="㎥/h / kW">
+  <option value="M">
+  <option value="m">
+  <option value="mm">
+  <option value="Pa">
+  <option value="kPa">
+  <option value="MPa">
+  <option value="mmAq">
+  <option value="bar">
+  <option value="kgf/cm²">
+  <option value="MPa / ℃">
+  <option value="rpm">
+  <option value="rpm / ㎥/h">
+  <option value="V">
+  <option value="A">
+  <option value="V / A">
+  <option value="℃">
+  <option value="%">
+  <option value="kg/h">
+  <option value="N㎥/h">
+  <option value="dB">
+  <option value="ℓ">
+  <option value="TON">
+  <option value="COP">
+  <option value="Hz">
+  <option value="매/규격">
+  <option value="-">
+</datalist>
 
 <div id="toast" class="toast" role="status" aria-live="polite"></div>
 

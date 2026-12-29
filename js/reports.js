@@ -5,6 +5,7 @@ import { ensureInventorySpec, buildInventorySpecFromValues, countFilledInventory
 import { escapeHtml, sortLogs } from './utils.js';
 import { buildEquipmentQrPayload, generateQrSvg } from './qr.js';
 import { getEquipmentStatutoryTip } from './statutory-tips.js';
+import { findDuplicateEquipCodes, getDisplayEquipCode } from './equipment-bulk.js';
 
 export function findCheckLogForPeriod(eq, year, half) {
   const start = half === '상반기' ? `${year}-01-01` : `${year}-07-01`;
@@ -48,18 +49,25 @@ function getGroupSummary(equipments) {
 // =========================================================================
 // 1. [별지 제1호서식] 대상 현황표 (1쪽 총괄표 + 2~24쪽 개별 현황표 + 요약 일람)
 // =========================================================================
-function getForm1CoverItemStatus(item, equipments) {
+function getForm1CoverItemStatus(item, equipments, dupByEquipId = null) {
   const codes = new Set([item.code, ...(item.altCodes || [])]);
   const matched = equipments.filter(e => codes.has(e.cat));
-  if (!matched.length) return { checked: false, note: '' };
+  if (!matched.length) return { checked: false, note: '', hasDup: false };
   const totalQty = matched.reduce((s, e) => s + (Number(e.qty) || 1), 0);
   const perfCount = matched.filter(e => e.perfTarget === '대상').length;
-  return { checked: true, note: perfCount > 0 ? `${totalQty}대 (성능 ${perfCount})` : `${totalQty}대` };
+  const hasDup = Boolean(dupByEquipId && matched.some(e => dupByEquipId.has(e.id)));
+  return {
+    checked: true,
+    note: perfCount > 0 ? `${totalQty}대 (성능 ${perfCount})` : `${totalQty}대`,
+    hasDup
+  };
 }
 
-export function renderForm1CoverPageHtml({ db, facility, address, inspector, year, half, pageNum = 1 }) {
+export function renderForm1CoverPageHtml({ db, allEquipments = null, facility, address, inspector, year, half, pageNum = 1 }) {
   const leftSpans = buildGroupSpans(FORM1_COVER_LEFT);
   const rightSpans = buildGroupSpans(FORM1_COVER_RIGHT);
+  const dupAnalysis = findDuplicateEquipCodes(allEquipments || db.equipments || []);
+  const dupByEquipId = dupAnalysis.dupByEquipId;
   const periodText = half === '상반기'
     ? `${year}년  01월  01일부터    ${year}년  06월  30일까지`
     : `${year}년  07월  01일부터    ${year}년  12월  31일까지`;
@@ -68,8 +76,8 @@ export function renderForm1CoverPageHtml({ db, facility, address, inspector, yea
   for (let i = 0; i < FORM1_COVER_LEFT.length; i++) {
     const L = FORM1_COVER_LEFT[i];
     const R = FORM1_COVER_RIGHT[i];
-    const lStat = getForm1CoverItemStatus(L, db.equipments);
-    const rStat = getForm1CoverItemStatus(R, db.equipments);
+    const lStat = getForm1CoverItemStatus(L, db.equipments, dupByEquipId);
+    const rStat = getForm1CoverItemStatus(R, db.equipments, dupByEquipId);
 
     const leftGroupTd = leftSpans[i] > 0
       ? `<td class="c f2-grp" rowspan="${leftSpans[i]}">${escapeHtml(L.group).replace(/\n/g, '<br>')}</td>`
@@ -83,17 +91,27 @@ export function renderForm1CoverPageHtml({ db, facility, address, inspector, yea
         ${leftGroupTd}
         <td class="c">${escapeHtml(L.label).replace(/\n/g, '<br>')}</td>
         <td class="c f2-chk">${lStat.checked ? '[ v ]' : '[ &nbsp;&nbsp; ]'}</td>
-        <td class="c" style="font-size:11px;">${escapeHtml(lStat.note)}</td>
+        <td class="c" style="font-size:11px;">${escapeHtml(lStat.note)}${lStat.hasDup ? '<div class="f1-dup-warn-inline">번호 겹침</div>' : ''}</td>
         ${rightGroupTd}
         <td class="c">${escapeHtml(R.label).replace(/\n/g, '<br>')}</td>
         <td class="c f2-chk">${rStat.checked ? '[ v ]' : '[ &nbsp;&nbsp; ]'}</td>
-        <td class="c" style="font-size:11px;">${escapeHtml(rStat.note)}</td>
+        <td class="c" style="font-size:11px;">${escapeHtml(rStat.note)}${rStat.hasDup ? '<div class="f1-dup-warn-inline">번호 겹침</div>' : ''}</td>
       </tr>
     `);
   }
 
+  const scopeDups = (db.equipments || []).filter(e => dupByEquipId.has(e.id));
+  const dupCoverTags = Array.from(new Set(scopeDups.map(e => dupByEquipId.get(e.id).coreTag))).join(', ');
+  const dupCoverBanner = scopeDups.length > 0 ? `
+    <div class="f1-dup-banner">
+      <strong>⚠ 번호 겹침 경고 (${scopeDups.length}대):</strong>
+      고유번호 <strong>${escapeHtml(dupCoverTags)}</strong>가 중복 등록되어 있습니다. 도면·현장 불일치 장비를 정리해 주세요.
+    </div>
+  ` : '';
+
   return `
     <div class="a4-sheet form2-page">
+      ${dupCoverBanner}
       <div class="form-kicker">■ 기계설비 유지관리기준 [별지 제1호서식]</div>
       <h2 class="form-title" style="margin-bottom:4px;">기계설비 유지관리 및 성능점검 대상 현황표</h2>
       <div class="f2-pageno">(${pageNum} 쪽)</div>
@@ -139,7 +157,9 @@ export function renderIndividualInventoryPageHtml({
   inspector,
   baseDate,
   pageNum = 2,
-  interactive = false
+  interactive = false,
+  dupInfo = null,
+  allEquipments = null
 }) {
   const tpl = getForm1Template(eq ? eq.cat : catCode);
   const saved = ensureInventorySpec(eq ? eq.inventorySpec : {});
@@ -150,11 +170,22 @@ export function renderIndividualInventoryPageHtml({
   const hiddenRowSet = new Set(saved.hiddenRowIds.map(Number));
   const customRows = saved.customRows;
 
+  const resolvedDup = dupInfo || (eq && Array.isArray(allEquipments) ? findDuplicateEquipCodes(allEquipments).dupByEquipId.get(eq.id) : null);
+  const dispCode = eq ? getDisplayEquipCode(eq.id) : '';
   const dispInspector = saved.inspector || inspector || '';
   const dispDate = saved.date || baseDate || '';
-  const dispLocation = eq
-    ? `${eq.location || `${eq.building} ${eq.floor}`} (${eq.id}${eq.name ? ` · ${eq.name}` : ''})`
+  const dispLocationText = eq
+    ? `${eq.location || `${eq.building} ${eq.floor}`} (${dispCode}${eq.name ? ` · ${eq.name}` : ''})`
     : '';
+  const dispLocationHtml = `${escapeHtml(dispLocationText)}${resolvedDup ? ' <span class="f1-dup-warn-tag">번호 겹침</span>' : ''}`;
+  const dupBannerHtml = resolvedDup ? `
+    <div class="f1-dup-banner">
+      <strong>⚠ 번호 겹침 (${escapeHtml(resolvedDup.coreTag)}):</strong>
+      동일한 고유번호가 총 ${resolvedDup.count}대 장비에서 중복 사용 중입니다
+      (${escapeHtml((resolvedDup.peers || []).map(p => `${getDisplayEquipCode(p.id)} ${p.name}`).join(', '))}).
+      기존 도면 장비를 삭제하거나 번호를 수정해 정리해 주세요.
+    </div>
+  ` : '';
 
   const hiddenCount = (tpl.specRows || []).filter((_, i) => hiddenRowSet.has(i)).length
     + (tpl.topFields || []).filter(f => hiddenTopSet.has(f.key)).length;
@@ -256,6 +287,7 @@ export function renderIndividualInventoryPageHtml({
     return `
       <div class="a4-sheet form2-page" data-f1-page-equip="${eq ? escapeHtml(eq.id) : ''}">
         ${editBar}
+        ${dupBannerHtml}
         <div class="form-kicker">■ 기계설비 유지관리기준 [별지 제1호서식]</div>
         <h2 class="form-title" style="margin-bottom:4px;">${escapeHtml(tpl.title)}</h2>
         <div class="f2-pageno">(${pageNum} 쪽)</div>
@@ -274,7 +306,7 @@ export function renderIndividualInventoryPageHtml({
             <th>점검일자</th>
             <td>${escapeHtml(dispDate)}</td>
             <th>설치위치(No.)</th>
-            <td>${escapeHtml(dispLocation)}</td>
+            <td>${dispLocationHtml}</td>
           </tr>
           ${topRowsHtml}
           ${customSimpleRowsHtml}
@@ -302,6 +334,8 @@ export function renderIndividualInventoryPageHtml({
     const idx = r.origIdx;
     const rowData = savedRows[idx] || {};
     const val = rowData.val || '';
+    const unitVal = rowData.unit !== undefined ? rowData.unit : (r.unit || '-');
+    const staticUnit = (rowData.unit && String(rowData.unit).trim()) ? rowData.unit : (r.unit || '-');
     const note = rowData.note || '';
 
     let itemTds = '';
@@ -314,6 +348,10 @@ export function renderIndividualInventoryPageHtml({
       itemTds = `<td class="c" colspan="2" style="width:32%;">${escapeHtml(r.label)}</td>`;
     }
 
+    const unitCell = interactive && eq
+      ? `<td class="c" style="width:14%;"><input type="text" class="f2-note-input f1-unit-input" list="banheeUnitPresets" style="text-align:center;" data-f1-row-unit="${escapeHtml(eq.id)}" data-idx="${idx}" value="${escapeHtml(unitVal)}" placeholder="${escapeHtml(r.unit || '-')}" title="단위를 직접 변경하거나 선택할 수 있습니다"></td>`
+      : `<td class="c" style="width:14%;">${escapeHtml(staticUnit)}</td>`;
+
     const valCell = interactive && eq
       ? `<td class="c"><input type="text" class="f2-note-input" style="text-align:center;" data-f1-row-val="${escapeHtml(eq.id)}" data-idx="${idx}" value="${escapeHtml(val)}" placeholder="${escapeHtml(r.ph || '')}"></td>`
       : `<td class="c">${escapeHtml(val || (r.ph || ''))}</td>`;
@@ -325,7 +363,7 @@ export function renderIndividualInventoryPageHtml({
     return `
       <tr>
         ${itemTds}
-        <td class="c" style="width:14%;">${escapeHtml(r.unit || '-')}</td>
+        ${unitCell}
         ${valCell}
         ${noteCell}
       </tr>
@@ -343,7 +381,7 @@ export function renderIndividualInventoryPageHtml({
             <input type="text" class="f2-note-input" style="text-align:center;" data-f1-custom="${escapeHtml(eq.id)}" data-cid="${escapeHtml(cr.id)}" data-field="label" value="${escapeHtml(cr.label || '')}" placeholder="항목명 입력">
           </td>
           <td class="c" style="width:14%;">
-            <input type="text" class="f2-note-input" style="text-align:center;" data-f1-custom="${escapeHtml(eq.id)}" data-cid="${escapeHtml(cr.id)}" data-field="unit" value="${escapeHtml(cr.unit || '')}" placeholder="단위">
+            <input type="text" class="f2-note-input f1-unit-input" list="banheeUnitPresets" style="text-align:center;" data-f1-custom="${escapeHtml(eq.id)}" data-cid="${escapeHtml(cr.id)}" data-field="unit" value="${escapeHtml(cr.unit || '')}" placeholder="단위">
           </td>
           <td class="c">
             <input type="text" class="f2-note-input" style="text-align:center;" data-f1-custom="${escapeHtml(eq.id)}" data-cid="${escapeHtml(cr.id)}" data-field="val" value="${escapeHtml(cr.val || '')}" placeholder="설계값">
@@ -386,6 +424,7 @@ export function renderIndividualInventoryPageHtml({
   return `
     <div class="a4-sheet form2-page" data-f1-page-equip="${eq ? escapeHtml(eq.id) : ''}">
       ${editBar}
+      ${dupBannerHtml}
       <div class="form-kicker">■ 기계설비 유지관리기준 [별지 제1호서식]</div>
       <h2 class="form-title" style="margin-bottom:4px;">${escapeHtml(tpl.title)}</h2>
       <div class="f2-pageno">(${pageNum} 쪽)</div>
@@ -404,7 +443,7 @@ export function renderIndividualInventoryPageHtml({
           <th>점검일자</th>
           <td>${escapeHtml(dispDate)}</td>
           <th>설치위치(No.)</th>
-          <td>${escapeHtml(dispLocation)}</td>
+          <td>${dispLocationHtml}</td>
         </tr>
         ${topRowsHtml}
       </table>
@@ -440,8 +479,10 @@ export function renderIndividualInventoryPageHtml({
   `;
 }
 
-export function renderInventorySummaryTableHtml({ db, facility, address, inspector, baseDate }) {
+export function renderInventorySummaryTableHtml({ db, allEquipments = null, facility, address, inspector, baseDate }) {
   const summaries = getGroupSummary(db.equipments);
+  const dupAnalysis = findDuplicateEquipCodes(allEquipments || db.equipments || []);
+  const dupByEquipId = dupAnalysis.dupByEquipId;
   const summaryRows = [];
   for (let i = 0; i < summaries.length; i += 2) {
     const a = summaries[i];
@@ -473,11 +514,13 @@ export function renderInventorySummaryTableHtml({ db, facility, address, inspect
 
   const rows = sortedEquips.map((e, idx) => {
     const grp = CAT_GROUP_MAP[e.cat] || { no: 13, name: '기타 설비' };
+    const dup = dupByEquipId.get(e.id);
+    const dispId = getDisplayEquipCode(e.id);
     return `
-      <tr>
+      <tr${dup ? ' class="f1-dup-row"' : ''}>
         <td class="c">${idx + 1}</td>
         <td><span style="font-weight:700;">${grp.no}. ${escapeHtml(grp.name)}</span><br><span style="color:#475569;font-size:11px;">${escapeHtml(CAT_LABEL[e.cat] || e.cat)}</span></td>
-        <td class="c">${escapeHtml(e.id)}<br><span style="color:#475569;font-size:11px;">${escapeHtml(e.building)} ${escapeHtml(e.floor)} ${escapeHtml(e.location)}</span></td>
+        <td class="c"><span${dup ? ' style="color:#dc2626;font-weight:800;"' : ''}>${escapeHtml(dispId)}</span>${dup ? '<div><span class="f1-dup-warn-tag">번호 겹침</span></div>' : ''}<br><span style="color:#475569;font-size:11px;">${escapeHtml(e.building)} ${escapeHtml(e.floor)} ${escapeHtml(e.location)}</span></td>
         <td>${escapeHtml(e.name)}</td>
         <td>${escapeHtml(e.maker || '[미기입]')}<br><span style="color:#475569;font-size:11px;">${escapeHtml(e.model || '-')} ${e.mfgDate ? `(${escapeHtml(e.mfgDate)})` : ''}</span></td>
         <td>${escapeHtml(e.capacity || '[확인 필요]')}<br><span style="color:#475569;font-size:11px;">${escapeHtml(e.power || '-')}</span></td>
@@ -489,8 +532,17 @@ export function renderInventorySummaryTableHtml({ db, facility, address, inspect
     `;
   }).join('');
 
+  const summaryDupCount = sortedEquips.filter(e => dupByEquipId.has(e.id)).length;
+  const summaryDupBanner = summaryDupCount > 0 ? `
+    <div class="f1-dup-banner">
+      <strong>⚠ 번호 겹침 장비 ${summaryDupCount}대 감지:</strong>
+      아래 표에 빨간색 <span class="f1-dup-warn-tag">번호 겹침</span>으로 표시된 장비들의 번호를 정리해 주세요.
+    </div>
+  ` : '';
+
   return `
     <div class="a4-sheet">
+      ${summaryDupBanner}
       <div class="form-kicker">■ 기계설비 유지관리기준 [별지 제1호서식] 요약 일람표</div>
       <h2 class="form-title">기계설비 전체 등록 요약 일람표</h2>
       <table class="form-meta-tbl">
@@ -545,18 +597,21 @@ export function renderInventorySummaryTableHtml({ db, facility, address, inspect
   `;
 }
 
-export function renderInventoryReportHtml({ db, facility, address, inspector, baseDate, year, half, scope = 'all' }) {
+export function renderInventoryReportHtml({ db, allEquipments = null, facility, address, inspector, baseDate, year, half, scope = 'all' }) {
+  const siteEquips = allEquipments || db.equipments || [];
+  const dupByEquipId = findDuplicateEquipCodes(siteEquips).dupByEquipId;
+
   if (scope === 'cover') {
-    return renderForm1CoverPageHtml({ db, facility, address, inspector, year, half, pageNum: 1 });
+    return renderForm1CoverPageHtml({ db, allEquipments: siteEquips, facility, address, inspector, year, half, pageNum: 1 });
   }
   if (scope === 'summary') {
-    return renderInventorySummaryTableHtml({ db, facility, address, inspector, baseDate });
+    return renderInventorySummaryTableHtml({ db, allEquipments: siteEquips, facility, address, inspector, baseDate });
   }
   if (scope.startsWith('equip:')) {
     const eqId = scope.slice(6);
     const eq = db.equipments.find(e => e.id === eqId);
     if (!eq) return `<div class="a4-sheet"><div class="empty-state">선택한 장비를 찾을 수 없습니다.</div></div>`;
-    return renderIndividualInventoryPageHtml({ eq, catCode: eq.cat, inspector, baseDate, pageNum: 1, interactive: true });
+    return renderIndividualInventoryPageHtml({ eq, catCode: eq.cat, inspector, baseDate, pageNum: 1, interactive: true, dupInfo: dupByEquipId.get(eq.id) || null });
   }
   if (scope.startsWith('blank:')) {
     const catCode = scope.slice(6);
@@ -565,7 +620,7 @@ export function renderInventoryReportHtml({ db, facility, address, inspector, ba
   }
 
   // 기본 'all': 1쪽 총괄표 + 등록 장비별 개별 현황표 (각 1쪽)
-  const pages = [renderForm1CoverPageHtml({ db, facility, address, inspector, year, half, pageNum: 1 })];
+  const pages = [renderForm1CoverPageHtml({ db, allEquipments: siteEquips, facility, address, inspector, year, half, pageNum: 1 })];
   const sortedEquips = db.equipments.slice().sort((a, b) => {
     const ga = (CAT_GROUP_MAP[a.cat] && CAT_GROUP_MAP[a.cat].no) || 99;
     const gb = (CAT_GROUP_MAP[b.cat] && CAT_GROUP_MAP[b.cat].no) || 99;
@@ -573,7 +628,7 @@ export function renderInventoryReportHtml({ db, facility, address, inspector, ba
     return String(a.id).localeCompare(String(b.id));
   });
   sortedEquips.forEach((eq, idx) => {
-    pages.push(renderIndividualInventoryPageHtml({ eq, catCode: eq.cat, inspector, baseDate, pageNum: idx + 2, interactive: true }));
+    pages.push(renderIndividualInventoryPageHtml({ eq, catCode: eq.cat, inspector, baseDate, pageNum: idx + 2, interactive: true, dupInfo: dupByEquipId.get(eq.id) || null }));
   });
   return pages.join('');
 }
@@ -713,7 +768,7 @@ export function renderIndividualChecklistPageHtml({
   const dispInspector = (saved && saved.inspector) || inspector || '';
   const dispDate = (saved && saved.date) || (fallbackLog && fallbackLog.date) || baseDate || '';
   const dispLocation = eq
-    ? `${eq.location || `${eq.building} ${eq.floor}`} (${eq.id}${eq.name ? ` · ${eq.name}` : ''})`
+    ? `${eq.location || `${eq.building} ${eq.floor}`} (${getDisplayEquipCode(eq.id)}${eq.name ? ` · ${eq.name}` : ''})`
     : '';
   const defaultCycle = eq ? defaultCycleShort(eq.cycle) : '';
   const cycles = ['일일', '주간', '월간', '분기', '반기'];
@@ -1004,19 +1059,22 @@ export function renderChecklistReportHtml({ db, facility, address, inspector, ba
 // =========================================================================
 // 5. QR 라벨 시트
 // =========================================================================
-export function renderQrLabelsSheetHtml({ db, facility }) {
+export function renderQrLabelsSheetHtml({ db, allEquipments = null, facility }) {
   if (!db.equipments.length) {
     return `<div class="a4-sheet"><div class="empty-state">등록된 설비가 없어 QR 라벨을 생성할 수 없습니다.</div></div>`;
   }
+  const dupByEquipId = findDuplicateEquipCodes(allEquipments || db.equipments || []).dupByEquipId;
   const cards = db.equipments.map(e => {
     const payload = buildEquipmentQrPayload(e.id);
     const svg = generateQrSvg(payload, 112);
+    const dup = dupByEquipId.get(e.id);
+    const dispCode = getDisplayEquipCode(e.id);
     return `
       <div class="qr-sheet-card">
         <div class="qr-sheet-svg">${svg}</div>
         <div class="qr-sheet-info">
           <div class="qr-sheet-facility">${escapeHtml(facility)}</div>
-          <div class="qr-sheet-code">${escapeHtml(e.id)}</div>
+          <div class="qr-sheet-code">${escapeHtml(dispCode)}${dup ? ' <span class="f1-dup-warn-tag">번호 겹침</span>' : ''}</div>
           <div class="qr-sheet-name">${escapeHtml(e.name)}</div>
           <div class="qr-sheet-meta">${escapeHtml(e.location || `${e.building} ${e.floor}`)} · ${escapeHtml(e.cycle)}</div>
         </div>
@@ -1025,7 +1083,7 @@ export function renderQrLabelsSheetHtml({ db, facility }) {
   }).join('');
 
   return `
-    <div class="a4-sheet">
+    <div class="a4-sheet qr-sheet-page">
       <div class="form-kicker">현장 부착용 기계설비 관리 QR 스티커 시트 (방수 라벨지 권장)</div>
       <h2 class="form-title">${escapeHtml(facility)} · 기계설비 QR 라벨 (${db.equipments.length}대)</h2>
       <div class="qr-sheet-grid">${cards}</div>

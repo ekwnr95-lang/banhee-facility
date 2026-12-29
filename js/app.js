@@ -27,7 +27,13 @@ import { mountDesignSpecEditor, ensureInventorySpec, buildInventorySpecFromValue
 import {
   generateNextEquipmentCode,
   parseEquipmentCode,
+  getDisplayEquipCode,
   extractCoreEquipTag,
+  getCategorySeqUsageMap,
+  buildEquipmentCodeWithSeq,
+  findDuplicateEquipCodes,
+  healDuplicateSuffixIds,
+  renameEquipmentWithCustomCode,
   findEquipmentByCodeOrTag,
   planBulkCodeRegeneration,
   applyBulkCodeRegeneration,
@@ -54,6 +60,11 @@ import {
   renderPerformanceSampleTableHtml,
   computePerformanceSamplePlan
 } from './statutory-tips.js';
+import {
+  initGlobalTableDragScroll,
+  enhanceScrollableTables,
+  createReportZoomController
+} from './table-ux.js';
 
 // --- App State ---
 let rootDB = createDefaultDB(false);
@@ -80,6 +91,7 @@ let qrScanner = null;
 let driveSync = null;
 let buildingCtrl = null;
 let regSpecEditor = null;
+let reportZoomCtrl = null;
 let currentTipIndex = 0;
 let activeLawTab = 'audit';
 let lawTipCategory = 'all';
@@ -391,32 +403,141 @@ function syncFacilityMetaFromBuilding() {
   populateBuildingSuggestions();
 }
 
-// --- Code Generator (현장 전체 분류별 고유번호 CRAC-01/PMP-01/HX-01 + 편의 위치 접두사) ---
+// --- Code Generator (현장 전체 분류별 고유번호 CRAC-01/PMP-01/HX-01 + 순번 선택 + 번호 겹침 감지) ---
 function generateNextCode(building, floor, cat) {
   return generateNextEquipmentCode(db.equipments, building, floor, cat);
 }
 
 function formatEquipCodeHtml(id) {
-  const parsed = parseEquipmentCode(id);
-  if (!parsed || !parsed.locationPrefix) return escapeHtml(id || '');
+  const disp = getDisplayEquipCode(id);
+  const parsed = parseEquipmentCode(disp);
+  if (!parsed || !parsed.locationPrefix) return escapeHtml(disp || '');
   return `<span class="code-loc-prefix">${escapeHtml(parsed.locationPrefix)}-</span><span class="code-core-tag">${escapeHtml(parsed.coreTag)}</span>`;
 }
 
-function updateCodePreview() {
+function buildSeqSelectOptionsHtml(cat, { excludeId = '', selectedSeq = '', includeAuto = true } = {}) {
+  const usage = getCategorySeqUsageMap(db.equipments, cat, { excludeId });
+  const maxOpt = Math.max(50, usage.maxSeq + 10, Number(selectedSeq) || 0);
+  const opts = [];
+  if (includeAuto) {
+    const nextStr = String(usage.nextSeq).padStart(2, '0');
+    opts.push(`<option value="" ${selectedSeq === '' ? 'selected' : ''}>자동 (다음 번호: ${nextStr})</option>`);
+  }
+  for (let n = 1; n <= maxOpt; n++) {
+    const nStr = String(n).padStart(2, '0');
+    const usedList = usage.bySeq.get(n) || [];
+    let label = `${nStr}`;
+    if (usedList.length > 0) {
+      const sample = usedList[0];
+      const more = usedList.length > 1 ? ` 외 ${usedList.length - 1}` : '';
+      label = `${nStr} (⚠ 번호 겹침 · ${sample.building || ''}-${sample.floor || ''} ${sample.name}${more})`;
+    } else if (n === usage.nextSeq) {
+      label = `${nStr} (추천 · 비어있음)`;
+    }
+    const isSel = String(selectedSeq) === String(n);
+    opts.push(`<option value="${n}" ${isSel ? 'selected' : ''}>${escapeHtml(label)}</option>`);
+  }
+  opts.push(`<option value="__custom__" ${selectedSeq === '__custom__' ? 'selected' : ''}>직접 입력 (번호 지정)...</option>`);
+  return opts.join('');
+}
+
+let lastRegSeqCat = '';
+
+function populateRegisterSeqSelect({ resetToAuto = false } = {}) {
+  const seqSel = document.getElementById('regSeq');
+  const seqCustom = document.getElementById('regSeqCustom');
+  const cat = document.getElementById('regCat') ? document.getElementById('regCat').value : 'PMP';
+  if (!seqSel) return;
+
+  const prevVal = resetToAuto ? '' : seqSel.value;
+  seqSel.innerHTML = buildSeqSelectOptionsHtml(cat, { selectedSeq: prevVal, includeAuto: true });
+  if (prevVal === '__custom__') {
+    seqSel.value = '__custom__';
+    if (seqCustom) seqCustom.style.display = 'block';
+  } else if (prevVal && Array.from(seqSel.options).some(o => o.value === prevVal)) {
+    seqSel.value = prevVal;
+    if (seqCustom) seqCustom.style.display = 'none';
+  } else {
+    seqSel.value = '';
+    if (seqCustom) {
+      seqCustom.style.display = 'none';
+      seqCustom.value = '';
+    }
+  }
+  lastRegSeqCat = cat;
+}
+
+function getRegisterSelectedCodeInfo() {
+  const b = document.getElementById('regBuilding') ? document.getElementById('regBuilding').value : '본관';
+  const f = document.getElementById('regFloor') ? document.getElementById('regFloor').value : 'B1';
+  const c = document.getElementById('regCat') ? document.getElementById('regCat').value : 'PMP';
+  const seqSel = document.getElementById('regSeq');
+  const seqCustom = document.getElementById('regSeqCustom');
+  const rawSel = seqSel ? seqSel.value : '';
+
+  let chosenSeq = null;
+  if (rawSel === '__custom__') {
+    const customNum = parseInt(seqCustom ? seqCustom.value : '', 10);
+    if (!Number.isNaN(customNum) && customNum >= 1) chosenSeq = customNum;
+  } else if (rawSel !== '') {
+    const num = parseInt(rawSel, 10);
+    if (!Number.isNaN(num) && num >= 1) chosenSeq = num;
+  }
+
+  if (chosenSeq !== null) {
+    return buildEquipmentCodeWithSeq(db.equipments, b, f, c, chosenSeq);
+  }
+  const usage = getCategorySeqUsageMap(db.equipments, c);
+  return buildEquipmentCodeWithSeq(db.equipments, b, f, c, usage.nextSeq);
+}
+
+function updateCodePreview({ resetSeq = false } = {}) {
   const b = document.getElementById('regBuilding').value;
   const f = document.getElementById('regFloor').value;
   const c = document.getElementById('regCat').value;
   const loc = document.getElementById('regLocation') ? document.getElementById('regLocation').value : '';
-  const code = generateNextCode(b, f, c);
+  populateRegisterSeqSelect({ resetToAuto: resetSeq || (lastRegSeqCat && lastRegSeqCat !== c) });
+
+  const info = getRegisterSelectedCodeInfo();
+  const previewBox = document.getElementById('genCodePreviewBox');
   const previewEl = document.getElementById('genCodePreview');
-  if (previewEl) previewEl.innerHTML = formatEquipCodeHtml(code);
+  if (previewEl) previewEl.innerHTML = formatEquipCodeHtml(info.displayId);
+  if (previewBox) previewBox.classList.toggle('is-dup', info.isDuplicate);
+
   const coreTagEl = document.getElementById('genCodeCoreBadge');
   if (coreTagEl) {
-    const core = extractCoreEquipTag(code);
-    coreTagEl.textContent = core ? `고유번호 ${core}` : '현황표 자동 연동';
+    if (info.isDuplicate) {
+      coreTagEl.className = 'badge badge-danger dup-code-warn-badge';
+      coreTagEl.textContent = `번호 겹침 · ${info.coreTag}`;
+    } else {
+      coreTagEl.className = 'badge badge-ok';
+      coreTagEl.textContent = info.coreTag ? `고유번호 ${info.coreTag}` : '현황표 자동 연동';
+    }
   }
+
+  const dupWarnEl = document.getElementById('genCodeDupWarn');
+  let dupNoteText = '';
+  if (info.isDuplicate) {
+    const peerNames = info.conflicts.map(eq => `${getDisplayEquipCode(eq.id)} (${eq.name})`).join(', ');
+    dupNoteText = `기존 장비 [${peerNames}]와 고유번호(${info.coreTag})가 겹칩니다. 그대로 등록할 수 있으며, 등록 후 현황표·목록에 빨간색 "번호 겹침" 경고가 표시됩니다.`;
+  }
+  if (dupWarnEl) {
+    if (info.isDuplicate) {
+      dupWarnEl.style.display = 'block';
+      dupWarnEl.innerHTML = `<strong>⚠ 번호 겹침:</strong> ${escapeHtml(dupNoteText)}`;
+    } else {
+      dupWarnEl.style.display = 'none';
+      dupWarnEl.textContent = '';
+    }
+  }
+
   if (regSpecEditor) {
-    regSpecEditor.setMeta({ code, location: loc || `${b || '본관'} ${f || 'B1'}` });
+    regSpecEditor.setMeta({
+      code: info.displayId,
+      location: loc || `${b || '본관'} ${f || 'B1'}`,
+      isDuplicate: info.isDuplicate,
+      dupNote: dupNoteText
+    });
   }
   renderRegisterCategoryTip(c);
 }
@@ -481,7 +602,10 @@ function openLawGuideModal(tab = 'audit') {
   document.querySelectorAll('[data-law-tab]').forEach(b => b.classList.toggle('active', b.dataset.lawTab === activeLawTab));
   renderLawGuideModalBody();
   const modal = document.getElementById('lawGuideModal');
-  if (modal) modal.classList.add('open');
+  if (modal) {
+    modal.classList.add('open');
+    requestAnimationFrame(() => enhanceScrollableTables(modal));
+  }
 }
 
 function closeLawGuideModal() {
@@ -1199,10 +1323,15 @@ function renderKPIs() {
   if (kpiFilter === 'all' && !buildingFilter) {
     notice.style.display = 'none';
   } else {
-    const labelMap = { perf: '성능점검 대상', dueSoon: '점검 예정 (7일 이내·초과)', partAlert: '부속 교체 임박·초과 (D-14 이하)' };
+    const labelMap = {
+      perf: '성능점검 대상',
+      dueSoon: '점검 예정 (7일 이내·초과)',
+      partAlert: '부속 교체 임박·초과 (D-14 이하)',
+      dupCode: '번호 겹침 장비만 보기'
+    };
     const chips = [];
     if (buildingFilter) chips.push(`<span class="badge badge-primary">건물 필터: ${escapeHtml(buildingFilter)}</span>`);
-    if (kpiFilter !== 'all') chips.push(`<span class="badge badge-primary">빠른 필터: ${labelMap[kpiFilter]}</span>`);
+    if (kpiFilter !== 'all') chips.push(`<span class="badge ${kpiFilter === 'dupCode' ? 'badge-danger' : 'badge-primary'}">빠른 필터: ${labelMap[kpiFilter]}</span>`);
     notice.style.display = 'flex';
     notice.innerHTML = `${chips.join(' ')} <button type="button" class="btn btn-secondary btn-xs" id="btnClearKpiFilter">필터 해제</button>`;
     document.getElementById('btnClearKpiFilter').addEventListener('click', () => {
@@ -1215,10 +1344,45 @@ function renderKPIs() {
   }
 }
 
-function renderEquipCardHtml(e) {
+function renderDashboardDupBanner() {
+  const bar = document.getElementById('dashboardDupBanner');
+  if (!bar) return;
+  const dupAnalysis = findDuplicateEquipCodes(db.equipments);
+  if (!dupAnalysis.hasDuplicates) {
+    bar.style.display = 'none';
+    bar.innerHTML = '';
+    if (kpiFilter === 'dupCode') kpiFilter = 'all';
+    return;
+  }
+  const tagsPreview = dupAnalysis.dupGroups.slice(0, 6).map(g => `${g.coreTag}(${g.items.length}대)`).join(', ');
+  const more = dupAnalysis.dupGroups.length > 6 ? ` 외 ${dupAnalysis.dupGroups.length - 6}건` : '';
+  const isFilteringDup = kpiFilter === 'dupCode';
+  bar.style.display = 'flex';
+  bar.innerHTML = `
+    <div class="dup-alert-text">
+      <span class="badge badge-danger dup-code-warn-badge">번호 겹침</span>
+      <span>고유번호가 겹치는 장비 <strong>${dupAnalysis.dupEquipCount}대</strong> (<code>${escapeHtml(tagsPreview)}</code>${escapeHtml(more)}) — 도면·현장 불일치 장비를 확인해 삭제하거나 번호를 수정해 주세요.</span>
+    </div>
+    <div style="display:flex;gap:6px;flex-wrap:wrap;flex-shrink:0;">
+      <button type="button" class="btn ${isFilteringDup ? 'btn-danger' : 'btn-danger-soft'} btn-xs" id="btnFilterDupCodes">${isFilteringDup ? '전체 장비 보기' : '번호 겹침만 보기'}</button>
+      <button type="button" class="btn btn-secondary btn-xs" id="btnDupBannerRegen">번호 일괄 정리</button>
+    </div>
+  `;
+  document.getElementById('btnFilterDupCodes')?.addEventListener('click', () => {
+    kpiFilter = (kpiFilter === 'dupCode') ? 'all' : 'dupCode';
+    renderDashboard();
+  });
+  document.getElementById('btnDupBannerRegen')?.addEventListener('click', () => openBulkRegenModal('all'));
+}
+
+function renderEquipCardHtml(e, dupByEquipId = null) {
   const checkDays = diffDays(e.nextCheckDate);
   const urgentPart = getUrgentPart(e);
+  const dupInfo = dupByEquipId ? dupByEquipId.get(e.id) : null;
   const badges = [];
+  if (dupInfo) {
+    badges.push(`<span class="badge badge-danger dup-code-warn-badge" title="고유번호 ${escapeHtml(dupInfo.coreTag)} 중복 (${dupInfo.count}대)">번호 겹침</span>`);
+  }
   if (e.perfTarget === '대상') badges.push(`<span class="badge badge-primary">성능점검 대상</span>`);
   if (checkDays !== null && checkDays <= 7) {
     badges.push(`<span class="badge ${checkDays < 0 ? 'badge-danger' : 'badge-warn'}">점검 ${formatDday(checkDays)}</span>`);
@@ -1242,7 +1406,7 @@ function renderEquipCardHtml(e) {
 
   const isBulkSelected = bulkMode && bulkSelectedIds.has(e.id);
   return `
-    <article class="equip-card ${bulkMode ? 'bulk-mode' : ''} ${isBulkSelected ? 'bulk-selected' : ''}" data-open-id="${escapeHtml(e.id)}" role="button" tabindex="0">
+    <article class="equip-card ${dupInfo ? 'has-dup-code' : ''} ${bulkMode ? 'bulk-mode' : ''} ${isBulkSelected ? 'bulk-selected' : ''}" data-open-id="${escapeHtml(e.id)}" role="button" tabindex="0">
       ${bulkMode ? `
         <div class="equip-bulk-chk-wrap">
           <input type="checkbox" class="equip-bulk-chk" data-bulk-chk="${escapeHtml(e.id)}" ${isBulkSelected ? 'checked' : ''} aria-label="${escapeHtml(e.name)} 선택">
@@ -1250,7 +1414,7 @@ function renderEquipCardHtml(e) {
       ` : ''}
       <div class="equip-main">
         <div class="equip-top">
-          <span class="equip-code">${formatEquipCodeHtml(e.id)}</span>
+          <span class="equip-code${dupInfo ? ' is-dup' : ''}">${formatEquipCodeHtml(e.id)}</span>
           <span class="equip-name">${escapeHtml(e.name)}</span>
           ${badges.join('')}
         </div>
@@ -1270,14 +1434,16 @@ function renderEquipCardHtml(e) {
   `;
 }
 
-function getFilteredDashboardEquipments() {
+function getFilteredDashboardEquipments(dupByEquipId = null) {
   const q = (document.getElementById('searchInput')?.value || '').trim().toLowerCase();
   const fl = document.getElementById('filterFloor')?.value || '';
   const ct = document.getElementById('filterCat')?.value || '';
+  const dupMap = dupByEquipId || findDuplicateEquipCodes(db.equipments).dupByEquipId;
 
   return (db.equipments || []).filter(e => {
     if (buildingFilter && (e.building || '본관') !== buildingFilter) return false;
     if (kpiFilter === 'perf' && e.perfTarget !== '대상') return false;
+    if (kpiFilter === 'dupCode' && !dupMap.has(e.id)) return false;
     if (kpiFilter === 'dueSoon') {
       const dd = diffDays(e.nextCheckDate);
       if (dd === null || dd > 7) return false;
@@ -1289,7 +1455,7 @@ function getFilteredDashboardEquipments() {
     if (fl && e.floor !== fl) return false;
     if (ct && e.cat !== ct) return false;
     if (q) {
-      const hay = `${e.id} ${e.name} ${e.model} ${e.maker} ${e.location} ${e.building}`.toLowerCase();
+      const hay = `${getDisplayEquipCode(e.id)} ${e.id} ${e.name} ${e.model} ${e.maker} ${e.location} ${e.building}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -1657,6 +1823,7 @@ function renderBulkMergeModalBody(forceFinder = false) {
         if (currentInventoryScope === `equip:${oldId}`) currentInventoryScope = `equip:${res.primary.id}`;
         if (currentChecklistScope === `equip:${oldId}`) currentChecklistScope = `equip:${res.primary.id}`;
       });
+      if (res.healedIdMap && res.healedIdMap.size) syncScopedIdsAfterRename(res.healedIdMap);
       bulkSelectedIds.add(res.primary.id);
       await persistDB();
       closeBulkMergeModal();
@@ -1697,6 +1864,7 @@ function confirmBulkDelete() {
     okText: `${targets.length}대 영구 삭제`,
     onOk: async () => {
       const res = bulkDeleteEquipments(db, ids);
+      if (res.healedIdMap && res.healedIdMap.size) syncScopedIdsAfterRename(res.healedIdMap);
       bulkSelectedIds.clear();
       if (res.deletedIds.includes(selectedId)) {
         selectedId = db.equipments[0] ? db.equipments[0].id : null;
@@ -1712,10 +1880,12 @@ function confirmBulkDelete() {
 function renderDashboard() {
   populateDynamicFilters();
   renderBuildingOverviewStrip();
+  renderDashboardDupBanner();
   renderKPIs();
   renderDashboardLawTip();
 
-  const list = getFilteredDashboardEquipments();
+  const dupByEquipId = findDuplicateEquipCodes(db.equipments).dupByEquipId;
+  const list = getFilteredDashboardEquipments(dupByEquipId);
   renderBulkActionBar(list);
 
   const wrap = document.getElementById('equipList');
@@ -1765,7 +1935,7 @@ function renderDashboard() {
               <button type="button" class="btn btn-secondary btn-xs" data-focus-bld="${escapeHtml(bName)}">이 동만 보기</button>
             </div>
           </div>
-          <div class="equip-list">${items.map(renderEquipCardHtml).join('')}</div>
+          <div class="equip-list">${items.map(item => renderEquipCardHtml(item, dupByEquipId)).join('')}</div>
         </div>
       `);
     });
@@ -1791,7 +1961,7 @@ function renderDashboard() {
       });
     });
   } else {
-    wrap.innerHTML = list.map(renderEquipCardHtml).join('');
+    wrap.innerHTML = list.map(item => renderEquipCardHtml(item, dupByEquipId)).join('');
   }
 
   wrap.querySelectorAll('[data-bulk-open-detail]').forEach(btn => {
@@ -1865,9 +2035,13 @@ function renderDetailQuickBar(eq) {
     return;
   }
   if (quickNav) quickNav.style.display = 'flex';
+  const dupByEquipId = findDuplicateEquipCodes(db.equipments).dupByEquipId;
   sel.innerHTML = groupedEntries.map(({ bName, items }) => `
     <optgroup label="${escapeHtml(bName)} (${items.length}대)">
-      ${items.map(item => `<option value="${escapeHtml(item.id)}" ${item.id === eq.id ? 'selected' : ''}>${escapeHtml(item.id)} · ${escapeHtml(item.name)}</option>`).join('')}
+      ${items.map(item => {
+        const isDup = dupByEquipId.has(item.id);
+        return `<option value="${escapeHtml(item.id)}" ${item.id === eq.id ? 'selected' : ''}>${escapeHtml(getDisplayEquipCode(item.id))}${isDup ? ' [번호 겹침]' : ''} · ${escapeHtml(item.name)}</option>`;
+      }).join('')}
     </optgroup>
   `).join('');
   sel.value = eq.id;
@@ -1976,12 +2150,28 @@ function renderDetail() {
   const eqLawTip = getEquipmentStatutoryTip(eq.cat);
   const eqBldObj = (db.buildings || []).find(b => b.name === (eq.building || '본관'));
   const eqAging = evaluateEquipmentAging(eq, eqBldObj && eqBldObj.approvalDate);
+  const detailDupMap = findDuplicateEquipCodes(db.equipments).dupByEquipId;
+  const detailDupInfo = detailDupMap.get(eq.id) || null;
+  const parsedEqCode = parseEquipmentCode(eq.id);
+  const currentSeqNum = parsedEqCode ? parsedEqCode.seq : 1;
+  const dupPeersBannerHtml = detailDupInfo ? `
+    <div class="dup-code-alert-bar detail-dup-alert">
+      <div class="dup-alert-text">
+        <span class="badge badge-danger dup-code-warn-badge">번호 겹침</span>
+        <span>고유번호 <strong>${escapeHtml(detailDupInfo.coreTag)}</strong>가 총 ${detailDupInfo.count}대 장비에서 겹치고 있습니다. 기존 도면 장비를 확인해 삭제하거나 아래 <strong>장비 번호(순번)</strong>를 변경해 정리하세요.</span>
+      </div>
+      <div style="display:flex;gap:6px;flex-wrap:wrap;">
+        ${detailDupInfo.peers.map(peer => `<button type="button" class="btn btn-danger-soft btn-xs" data-jump-dup-peer="${escapeHtml(peer.id)}">겹치는 장비 열기: ${escapeHtml(getDisplayEquipCode(peer.id))} (${escapeHtml(peer.name)})</button>`).join('')}
+      </div>
+    </div>
+  ` : '';
 
   container.innerHTML = `
     <div class="detail-hero">
       <div>
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
-          <span class="equip-code">${formatEquipCodeHtml(eq.id)}</span>
+          <span class="equip-code${detailDupInfo ? ' is-dup' : ''}">${formatEquipCodeHtml(eq.id)}</span>
+          ${detailDupInfo ? `<span class="badge badge-danger dup-code-warn-badge">번호 겹침</span>` : ''}
           <span class="badge ${eq.perfTarget === '대상' ? 'badge-primary' : 'badge-gray'}">성능점검 ${escapeHtml(eq.perfTarget)}</span>
           <span class="badge ${checkDays !== null && checkDays <= 7 ? (checkDays < 0 ? 'badge-danger' : 'badge-warn') : 'badge-ok'}">다음 점검 ${formatDday(checkDays)}</span>
           <span class="badge ${eqAging.badgeClass}" title="${escapeHtml(eqAging.basisSource ? `기준: ${eqAging.basisSource}` : '제조년월 입력 시 자동 계산')}">${escapeHtml(eqAging.label)}</span>
@@ -1996,6 +2186,8 @@ function renderDetail() {
         <button type="button" class="btn btn-danger-soft btn-sm" id="btnDeleteEquip">장비 삭제</button>
       </div>
     </div>
+
+    ${dupPeersBannerHtml}
 
     <div class="inline-law-tip detail-law-tip">
       <div class="inline-law-tip-head">
@@ -2073,6 +2265,16 @@ function renderDetail() {
               <select name="cat" class="select">
                 ${buildCategoryOptionsHtml(eq.cat)}
               </select>
+            </div>
+            <div class="field">
+              <label>장비 번호 (01, 02, 03...)</label>
+              <div class="seq-picker-row">
+                <select name="seqSelect" id="detailSeqSelect" class="select" aria-label="장비 순번 변경">
+                  ${buildSeqSelectOptionsHtml(eq.cat, { excludeId: eq.id, selectedSeq: currentSeqNum, includeAuto: false })}
+                </select>
+                <input name="seqCustom" id="detailSeqCustom" class="input seq-custom-input" type="number" min="1" max="9999" placeholder="번호" style="display:none;" aria-label="장비 순번 직접 입력">
+              </div>
+              <div id="detailSeqLiveHint" class="field-hint" style="margin-top:3px;"></div>
             </div>
             <div class="field">
               <label>설치 위치</label>
@@ -2298,18 +2500,93 @@ function renderDetail() {
     });
   }
 
+  container.querySelectorAll('[data-jump-dup-peer]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      selectedId = btn.dataset.jumpDupPeer;
+      renderDetail();
+    });
+  });
+
   // Mount statutory Form 1 table editor inside Detail Edit Spec Form
+  const detailDupNote = detailDupInfo
+    ? `고유번호 ${detailDupInfo.coreTag}가 ${detailDupInfo.count}대 장비에서 중복 사용 중입니다 (${detailDupInfo.peers.map(p => `${getDisplayEquipCode(p.id)} ${p.name}`).join(', ')}).`
+    : '';
   const detailSpecEditor = mountDesignSpecEditor({
     container: document.getElementById('detailDesignSpecMount'),
     catCode: eq.cat,
     spec: JSON.parse(JSON.stringify(eq.inventorySpec || {})),
     basicValues: eq,
-    headerMeta: { code: eq.id, location: eq.location || `${eq.building} ${eq.floor}` }
+    headerMeta: {
+      code: getDisplayEquipCode(eq.id),
+      location: eq.location || `${eq.building} ${eq.floor}`,
+      isDuplicate: Boolean(detailDupInfo),
+      dupNote: detailDupNote
+    }
   });
   const detailCatSelect = document.querySelector('#editSpecForm select[name="cat"]');
+  const detailSeqSelect = document.getElementById('detailSeqSelect');
+  const detailSeqCustom = document.getElementById('detailSeqCustom');
+  const detailSeqHint = document.getElementById('detailSeqLiveHint');
+  const detailBldInp = document.querySelector('#editSpecForm input[name="building"]');
+  const detailFlrInp = document.querySelector('#editSpecForm input[name="floor"]');
+
+  const getDetailChosenSeq = () => {
+    if (!detailSeqSelect) return currentSeqNum;
+    if (detailSeqSelect.value === '__custom__') {
+      const n = parseInt(detailSeqCustom ? detailSeqCustom.value : '', 10);
+      return (!Number.isNaN(n) && n >= 1) ? n : currentSeqNum;
+    }
+    const n = parseInt(detailSeqSelect.value, 10);
+    return (!Number.isNaN(n) && n >= 1) ? n : currentSeqNum;
+  };
+
+  const syncDetailCodePreview = ({ rebuildSeqOpts = false } = {}) => {
+    const curCat = detailCatSelect ? detailCatSelect.value : eq.cat;
+    const curBld = detailBldInp ? detailBldInp.value.trim() || eq.building : eq.building;
+    const curFlr = detailFlrInp ? detailFlrInp.value.trim() || eq.floor : eq.floor;
+    if (rebuildSeqOpts && detailSeqSelect) {
+      const nextDefault = curCat === eq.cat
+        ? currentSeqNum
+        : getCategorySeqUsageMap(db.equipments, curCat, { excludeId: eq.id }).nextSeq;
+      detailSeqSelect.innerHTML = buildSeqSelectOptionsHtml(curCat, { excludeId: eq.id, selectedSeq: nextDefault, includeAuto: false });
+      detailSeqSelect.value = String(nextDefault);
+      if (detailSeqCustom) { detailSeqCustom.style.display = 'none'; detailSeqCustom.value = ''; }
+    }
+    if (detailSeqSelect && detailSeqCustom) {
+      detailSeqCustom.style.display = detailSeqSelect.value === '__custom__' ? 'block' : 'none';
+    }
+    const seqNum = getDetailChosenSeq();
+    const preview = buildEquipmentCodeWithSeq(db.equipments, curBld, curFlr, curCat, seqNum, { excludeId: eq.id });
+    if (detailSeqHint) {
+      if (preview.isDuplicate) {
+        const names = preview.conflicts.map(p => `${getDisplayEquipCode(p.id)}(${p.name})`).join(', ');
+        detailSeqHint.innerHTML = `<span style="color:#dc2626;font-weight:700;">⚠ 번호 겹침 (${escapeHtml(preview.coreTag)}):</span> ${escapeHtml(names)}와 겹칩니다. 저장 후 현황표에 빨간색 경고가 표시됩니다.`;
+      } else {
+        detailSeqHint.innerHTML = `저장 시 장비번호: <code>${escapeHtml(preview.displayId)}</code>`;
+      }
+    }
+    if (detailSpecEditor) {
+      detailSpecEditor.setMeta({
+        code: preview.displayId,
+        isDuplicate: preview.isDuplicate,
+        dupNote: preview.isDuplicate
+          ? `고유번호 ${preview.coreTag}가 기존 장비(${preview.conflicts.map(p => `${getDisplayEquipCode(p.id)} ${p.name}`).join(', ')})와 겹칩니다.`
+          : ''
+      });
+    }
+  };
+  syncDetailCodePreview();
+
   if (detailCatSelect && detailSpecEditor) {
-    detailCatSelect.addEventListener('change', () => detailSpecEditor.setCat(detailCatSelect.value));
+    detailCatSelect.addEventListener('change', () => {
+      detailSpecEditor.setCat(detailCatSelect.value);
+      syncDetailCodePreview({ rebuildSeqOpts: true });
+    });
   }
+  if (detailSeqSelect) detailSeqSelect.addEventListener('change', () => syncDetailCodePreview());
+  if (detailSeqCustom) detailSeqCustom.addEventListener('input', () => syncDetailCodePreview());
+  if (detailBldInp) detailBldInp.addEventListener('input', () => syncDetailCodePreview());
+  if (detailFlrInp) detailFlrInp.addEventListener('input', () => syncDetailCodePreview());
 
   // Edit Spec
   document.getElementById('editSpecForm').addEventListener('submit', async ev => {
@@ -2319,6 +2596,7 @@ function renderDetail() {
     const prevFloor = eq.floor;
     const prevCat = eq.cat;
     const prevId = eq.id;
+    const targetSeq = getDetailChosenSeq();
 
     eq.name = fd.get('name').trim();
     eq.building = fd.get('building').trim() || (db.buildings[0] ? db.buildings[0].name : '본관');
@@ -2341,16 +2619,22 @@ function renderDetail() {
     }
     ensureBuildingInSite(db, eq.building);
 
-    // 건물·층·분류가 바뀌면 위치 접두사(또는 분류 고유번호)를 자동 동기화 — 같은 분류 이동 시 고유번호(PMP-01 등)는 그대로 유지!
+    // 건물·층·분류·순번(01, 02, 03...) 변경 시 장비번호와 도면 핀 참조를 안전하게 동기화 (번호 겹침 허용·경고 표시)
     let codeMsg = '';
-    if (eq.building !== prevBuilding || eq.floor !== prevFloor || eq.cat !== prevCat) {
-      const regen = applyBulkCodeRegeneration(db, { targetIds: [prevId], mode: 'mismatch' });
-      if (regen.changedCount > 0) {
-        syncScopedIdsAfterRename(regen.idMap);
-        const core = extractCoreEquipTag(eq.id);
-        codeMsg = eq.cat === prevCat
-          ? ` (위치 접두사 갱신: ${eq.id} · 고유번호 ${core} 유지)`
-          : ` (분류 변경으로 고유번호 갱신: ${eq.id})`;
+    if (eq.building !== prevBuilding || eq.floor !== prevFloor || eq.cat !== prevCat || targetSeq !== currentSeqNum) {
+      const renamed = renameEquipmentWithCustomCode(db, prevId, {
+        building: eq.building,
+        floor: eq.floor,
+        cat: eq.cat,
+        seq: targetSeq
+      });
+      if (renamed.idMap && renamed.idMap.size > 0) {
+        syncScopedIdsAfterRename(renamed.idMap);
+      }
+      if (renamed.changed || renamed.isDuplicate) {
+        codeMsg = renamed.isDuplicate
+          ? ` (⚠ 번호 겹침: ${renamed.displayId} · 현황표에 경고 표시됨)`
+          : ` (장비번호 갱신: ${renamed.displayId})`;
       }
     }
 
@@ -2558,7 +2842,7 @@ function renderDetail() {
   document.getElementById('btnDeleteEquip').addEventListener('click', () => {
     openConfirm({
       title: '장비 삭제 확인',
-      desc: `[${eq.id}] ${eq.name} 장비와 연결된 모든 이력(${eq.logs.length}건)·부속(${eq.parts.length}건)을 삭제합니다. 계속할까요?`,
+      desc: `[${getDisplayEquipCode(eq.id)}] ${eq.name} 장비와 연결된 모든 이력(${eq.logs.length}건)·부속(${eq.parts.length}건)을 삭제합니다. 계속할까요?`,
       okText: '영구 삭제',
       onOk: async () => {
         db.equipments = db.equipments.filter(e => e.id !== eq.id);
@@ -2567,6 +2851,8 @@ function renderDetail() {
             d.pins = d.pins.filter(p => p.equipId !== eq.id);
           }
         });
+        const healed = healDuplicateSuffixIds(db);
+        if (healed.size > 0) syncScopedIdsAfterRename(healed);
         selectedId = db.equipments[0] ? db.equipments[0].id : null;
         await persistDB();
         renderKPIs();
@@ -2581,9 +2867,11 @@ function renderDetail() {
 function populateChecklistScopeSelect(targetDb = db) {
   const sel = document.getElementById('repChecklistScope');
   if (!sel) return;
-  const equipOpts = targetDb.equipments.map(e =>
-    `<option value="equip:${escapeHtml(e.id)}">${escapeHtml(e.id)} · ${escapeHtml(e.name)}</option>`
-  ).join('');
+  const dupByEquipId = findDuplicateEquipCodes(db.equipments).dupByEquipId;
+  const equipOpts = targetDb.equipments.map(e => {
+    const isDup = dupByEquipId.has(e.id);
+    return `<option value="equip:${escapeHtml(e.id)}">${escapeHtml(getDisplayEquipCode(e.id))}${isDup ? ' [번호 겹침]' : ''} · ${escapeHtml(e.name)}</option>`;
+  }).join('');
   const blankOpts = Object.entries(FORM2_TEMPLATES).map(([code, tpl]) =>
     `<option value="blank:${code}">${tpl.pageNo}쪽 · ${escapeHtml(tpl.title)} (빈 서식)</option>`
   ).join('');
@@ -2760,9 +3048,11 @@ function bindForm2InteractiveEvents(sheet) {
 function populateInventoryScopeSelect(targetDb = db) {
   const sel = document.getElementById('repInventoryScope');
   if (!sel) return;
-  const equipOpts = targetDb.equipments.map(e =>
-    `<option value="equip:${escapeHtml(e.id)}">${escapeHtml(e.id)} · ${escapeHtml(e.name)}</option>`
-  ).join('');
+  const dupByEquipId = findDuplicateEquipCodes(db.equipments).dupByEquipId;
+  const equipOpts = targetDb.equipments.map(e => {
+    const isDup = dupByEquipId.has(e.id);
+    return `<option value="equip:${escapeHtml(e.id)}">${escapeHtml(getDisplayEquipCode(e.id))}${isDup ? ' [번호 겹침]' : ''} · ${escapeHtml(e.name)}</option>`;
+  }).join('');
   const blankOpts = Object.entries(FORM1_TEMPLATES).map(([code, tpl]) =>
     `<option value="blank:${code}">${tpl.pageNo}쪽 · ${escapeHtml(tpl.title)} (빈 서식)</option>`
   ).join('');
@@ -2796,6 +3086,16 @@ function bindForm1InteractiveEvents(sheet) {
       const eq = db.equipments.find(e => e.id === el.dataset.f1Top);
       if (!eq) return;
       ensureSpec(eq).top[el.dataset.key] = el.value;
+    });
+  });
+
+  sheet.querySelectorAll('[data-f1-row-unit]').forEach(el => {
+    el.addEventListener('input', () => {
+      const eq = db.equipments.find(e => e.id === el.dataset.f1RowUnit);
+      if (!eq) return;
+      const spec = ensureSpec(eq);
+      if (!spec.rows[el.dataset.idx]) spec.rows[el.dataset.idx] = {};
+      spec.rows[el.dataset.idx].unit = el.value;
     });
   });
 
@@ -3092,7 +3392,7 @@ function renderReport() {
       </div>
     ` : '';
     sheet.innerHTML = bulkAutoFillBanner + renderInventoryReportHtml({
-      db: reportDb, facility, address, inspector, baseDate,
+      db: reportDb, allEquipments: db.equipments, facility, address, inspector, baseDate,
       year: currentReportYear, half: currentHalf, scope: currentInventoryScope
     });
     bindForm1InteractiveEvents(sheet);
@@ -3109,8 +3409,12 @@ function renderReport() {
     halfToggle.style.display = 'none';
     invScopeSel.style.display = 'none';
     chkScopeSel.style.display = 'none';
-    sheet.innerHTML = renderQrLabelsSheetHtml({ db: reportDb, facility });
+    sheet.innerHTML = renderQrLabelsSheetHtml({ db: reportDb, allEquipments: db.equipments, facility });
   }
+  if (reportZoomCtrl) {
+    reportZoomCtrl.refresh({ isQr: currentReport === 'qrlabels' });
+  }
+  requestAnimationFrame(() => enhanceScrollableTables(document.getElementById('view-report')));
 }
 
 // --- QR Label & Scanner Modals ---
@@ -3118,10 +3422,12 @@ function openQrLabelModal(eq) {
   currentQrEquipment = eq;
   const payload = buildEquipmentQrPayload(eq.id);
   const svg = generateQrSvg(payload, 210);
-  document.getElementById('qrLabelTitle').textContent = `장비 QR 라벨 · ${eq.id}`;
+  const dispCode = getDisplayEquipCode(eq.id);
+  const isDup = findDuplicateEquipCodes(db.equipments).dupByEquipId.has(eq.id);
+  document.getElementById('qrLabelTitle').textContent = `장비 QR 라벨 · ${dispCode}${isDup ? ' (번호 겹침)' : ''}`;
   document.getElementById('qrLabelBody').innerHTML = `
     <div>${svg}</div>
-    <div style="font-size:15px;font-weight:700;">${escapeHtml(eq.name)}</div>
+    <div style="font-size:15px;font-weight:700;">${escapeHtml(eq.name)}${isDup ? ' <span class="badge badge-danger dup-code-warn-badge">번호 겹침</span>' : ''}</div>
     <div style="font-size:12.5px;color:var(--text-sub);">${escapeHtml(eq.location || `${eq.building} ${eq.floor}`)} · ${escapeHtml(eq.cycle)}</div>
     <div style="font-size:11px;color:var(--text-muted);word-break:break-all;">${escapeHtml(payload)}</div>
   `;
@@ -3254,6 +3560,14 @@ async function openSettingsModal(initialTab = 'drive') {
   const gCfg = await loadGeminiConfig();
   document.getElementById('geminiApiKey').value = gCfg.apiKey;
   document.getElementById('geminiModel').value = gCfg.model;
+  reportZoomCtrl = createReportZoomController({
+    wrapEl: document.getElementById('reportA4Wrap'),
+    stageEl: document.getElementById('reportScaleStage'),
+    pagesEl: document.getElementById('reportSheet'),
+    barEl: document.getElementById('reportViewBar')
+  });
+  initGlobalTableDragScroll();
+
   await refreshAiBadge();
   await updateBackupStats();
 
@@ -3494,12 +3808,26 @@ function bindEvents() {
     });
     el.addEventListener('change', () => {
       syncFloorLoc();
-      updateCodePreview();
+      updateCodePreview({ resetSeq: id === 'regCat' });
       if (id === 'regCat' && regSpecEditor) {
         regSpecEditor.setCat(document.getElementById('regCat').value);
       }
     });
   });
+  const regSeqEl = document.getElementById('regSeq');
+  const regSeqCustomEl = document.getElementById('regSeqCustom');
+  if (regSeqEl) {
+    regSeqEl.addEventListener('change', () => {
+      if (regSeqCustomEl) {
+        regSeqCustomEl.style.display = regSeqEl.value === '__custom__' ? 'block' : 'none';
+        if (regSeqEl.value === '__custom__') regSeqCustomEl.focus();
+      }
+      updateCodePreview();
+    });
+  }
+  if (regSeqCustomEl) {
+    regSeqCustomEl.addEventListener('input', () => updateCodePreview());
+  }
 
   // Detail Quick-Switch Navigation
   const detailQuickSel = document.getElementById('detailQuickSwitch');
@@ -3579,10 +3907,12 @@ function bindEvents() {
     btn.disabled = true;
     setScanStatus(`Gemini AI (${cfg.model})가 명판을 판독하는 중입니다... 잠시만 기다려 주세요.`);
     try {
+      const selectedCatHint = document.getElementById('regCat') ? document.getElementById('regCat').value : '';
       const res = await analyzeNameplateWithGemini({
         apiKey: cfg.apiKey,
         model: cfg.model,
-        dataUrl: pendingPhotoDataUrl
+        dataUrl: pendingPhotoDataUrl,
+        catHint: selectedCatHint
       });
       if (res.cat && CAT_LABEL[res.cat]) {
         document.getElementById('regCat').value = res.cat;
@@ -3739,7 +4069,8 @@ function bindEvents() {
     const building = document.getElementById('regBuilding').value.trim() || (db.buildings[0] ? db.buildings[0].name : '본관');
     const floor = document.getElementById('regFloor').value.trim() || 'B1';
     const cat = document.getElementById('regCat').value;
-    const newId = generateNextCode(building, floor, cat);
+    const codeInfo = getRegisterSelectedCodeInfo();
+    const newId = codeInfo.id;
     const partName = document.getElementById('regPartName').value.trim();
 
     const basic = regSpecEditor ? regSpecEditor.extractBasicFields() : { maker: '', model: '', capacity: '', power: '' };
@@ -3798,9 +4129,16 @@ function bindEvents() {
     setScanStatus('');
     document.getElementById('regNextDate').value = dateISO(30);
     document.getElementById('regPartNext').value = addMonthsISO(dateISO(0), 6);
-    updateCodePreview();
+    if (document.getElementById('regSeq')) document.getElementById('regSeq').value = '';
+    if (document.getElementById('regSeqCustom')) {
+      document.getElementById('regSeqCustom').value = '';
+      document.getElementById('regSeqCustom').style.display = 'none';
+    }
+    updateCodePreview({ resetSeq: true });
     switchView('detail');
-    showToast(`${newId} 장비가 등록되었습니다.`);
+    showToast(codeInfo.isDuplicate
+      ? `${codeInfo.displayId} 등록 완료 (⚠ 번호 겹침: 기존 ${codeInfo.coreTag} 장비를 정리해 주세요)`
+      : `${codeInfo.displayId} 장비가 등록되었습니다.`);
   });
 
   // Report Controls
@@ -4057,7 +4395,15 @@ function bindEvents() {
     const apiKey = document.getElementById('geminiApiKey').value.trim();
     const model = document.getElementById('geminiModel').value;
     await saveGeminiConfig({ apiKey, model });
-    await refreshAiBadge();
+    reportZoomCtrl = createReportZoomController({
+    wrapEl: document.getElementById('reportA4Wrap'),
+    stageEl: document.getElementById('reportScaleStage'),
+    pagesEl: document.getElementById('reportSheet'),
+    barEl: document.getElementById('reportViewBar')
+  });
+  initGlobalTableDragScroll();
+
+  await refreshAiBadge();
     showToast('Gemini AI 설정이 이 기기에 저장되었습니다.');
   });
 
@@ -4065,7 +4411,15 @@ function bindEvents() {
     document.getElementById('geminiApiKey').value = '';
     const model = document.getElementById('geminiModel').value;
     await saveGeminiConfig({ apiKey: '', model });
-    await refreshAiBadge();
+    reportZoomCtrl = createReportZoomController({
+    wrapEl: document.getElementById('reportA4Wrap'),
+    stageEl: document.getElementById('reportScaleStage'),
+    pagesEl: document.getElementById('reportSheet'),
+    barEl: document.getElementById('reportViewBar')
+  });
+  initGlobalTableDragScroll();
+
+  await refreshAiBadge();
     showToast('저장된 Gemini API 키를 삭제했습니다.');
   });
 
@@ -4404,6 +4758,14 @@ async function bootstrap() {
       switchView('dashboard');
     }
   });
+
+  reportZoomCtrl = createReportZoomController({
+    wrapEl: document.getElementById('reportA4Wrap'),
+    stageEl: document.getElementById('reportScaleStage'),
+    pagesEl: document.getElementById('reportSheet'),
+    barEl: document.getElementById('reportViewBar')
+  });
+  initGlobalTableDragScroll();
 
   await refreshAiBadge();
   await updateBackupStats();

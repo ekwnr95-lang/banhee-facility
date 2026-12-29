@@ -23,24 +23,40 @@ export function buildCodePrefix(building, floor, cat) {
 
 /**
  * 장비번호를 위치 편의 접두사(건물-층)와 현장 전체 고유번호(분류-순번, 예: CRAC-01, PMP-01, HX-01)로 분해합니다.
+ * - 동일 건물·층·분류·순번을 수동 등록할 때 붙는 내부 구분자(#2, #3)도 투명하게 파싱합니다.
  */
 export function parseEquipmentCode(id) {
   const s = String(id || '').trim();
   if (!s) return null;
-  const m = /^(?:(.+)-)?([A-Z]+(?:_[A-Z]+)?)-(\d+)$/i.exec(s);
+  const m = /^(?:(.+)-)?([A-Z]+(?:_[A-Z]+)?)-(\d+)(?:#(\d+))?$/i.exec(s);
   if (!m) return null;
   const locationPrefix = (m[1] || '').trim();
   const cat = m[2].toUpperCase();
   const seq = parseInt(m[3], 10);
   if (Number.isNaN(seq) || seq < 0) return null;
   const seqStr = String(seq).padStart(Math.max(2, m[3].length), '0');
+  const coreTag = `${cat}-${seqStr}`;
+  const displayId = locationPrefix ? `${locationPrefix}-${coreTag}` : coreTag;
   return {
     locationPrefix,
     cat,
     seq,
-    coreTag: `${cat}-${seqStr}`,
-    canonicalKey: `${cat}#${seq}`
+    seqStr,
+    coreTag,
+    canonicalKey: `${cat}#${seq}`,
+    dupSuffix: m[4] ? `#${m[4]}` : '',
+    displayId
   };
+}
+
+/**
+ * 화면·현황표·QR 출력용 깨끗한 장비번호를 반환합니다 (내부 중복 구분자 #2 등 제거).
+ */
+export function getDisplayEquipCode(id) {
+  const s = String(id || '').trim();
+  if (!s) return '';
+  const parsed = parseEquipmentCode(s);
+  return parsed ? parsed.displayId : s.replace(/#\d+$/, '');
 }
 
 /**
@@ -49,6 +65,210 @@ export function parseEquipmentCode(id) {
 export function extractCoreEquipTag(id) {
   const parsed = parseEquipmentCode(id);
   return parsed ? parsed.coreTag : '';
+}
+
+/**
+ * 특정 설비 분류에서 사용 중인 순번(01, 02, 03...) 현황 및 다음 추천 순번을 반환합니다.
+ */
+export function getCategorySeqUsageMap(equipments = [], cat, { excludeId = '' } = {}) {
+  const c = String(cat || 'PMP').trim().toUpperCase() || 'PMP';
+  const bySeq = new Map();
+  let maxSeq = 0;
+
+  (equipments || []).forEach(eq => {
+    if (!eq || !eq.id || (excludeId && eq.id === excludeId)) return;
+    const parsed = parseEquipmentCode(eq.id);
+    if (!parsed || parsed.cat !== c) return;
+    if (parsed.seq > maxSeq) maxSeq = parsed.seq;
+    if (!bySeq.has(parsed.seq)) bySeq.set(parsed.seq, []);
+    bySeq.get(parsed.seq).push(eq);
+  });
+
+  return {
+    cat: c,
+    maxSeq,
+    nextSeq: maxSeq + 1,
+    bySeq
+  };
+}
+
+/**
+ * 사용자가 직접 지정한 순번(01, 02, 03 등)으로 장비번호를 생성하고,
+ * 기존 장비와의 고유번호(예: CRAC-01) 겹침 여부를 함께 판별합니다.
+ * - 동일 건물·층·분류·순번이 이미 존재하더라도 내부 고유키(#2, #3)를 부여해
+ *   두 장비가 서로 덮어쓰거나 같이 삭제되지 않고 안전하게 수동 정리할 수 있도록 보장합니다.
+ */
+export function buildEquipmentCodeWithSeq(equipments = [], building, floor, cat, seq, { excludeId = '' } = {}) {
+  const loc = buildLocationPrefix(building, floor);
+  const c = String(cat || 'PMP').trim().toUpperCase() || 'PMP';
+  const numSeq = Math.max(1, Math.floor(Number(seq) || 1));
+  const seqStr = String(numSeq).padStart(2, '0');
+  const coreTag = `${c}-${seqStr}`;
+  const canonicalKey = `${c}#${numSeq}`;
+  const displayId = `${loc}-${coreTag}`;
+
+  const usedIds = new Set();
+  const conflicts = [];
+  (equipments || []).forEach(eq => {
+    if (!eq || !eq.id || (excludeId && eq.id === excludeId)) return;
+    usedIds.add(String(eq.id).trim());
+    const parsed = parseEquipmentCode(eq.id);
+    if (parsed && parsed.canonicalKey === canonicalKey) {
+      conflicts.push(eq);
+    }
+  });
+
+  let internalId = displayId;
+  if (usedIds.has(internalId)) {
+    let dupN = 2;
+    while (usedIds.has(`${displayId}#${dupN}`)) dupN++;
+    internalId = `${displayId}#${dupN}`;
+  }
+
+  return {
+    id: internalId,
+    displayId,
+    coreTag,
+    canonicalKey,
+    seq: numSeq,
+    seqStr,
+    isDuplicate: conflicts.length > 0,
+    conflicts
+  };
+}
+
+/**
+ * 현장 전체 장비 중 고유번호(CRAC-01, PMP-01 등)가 겹치는 장비 그룹과 매핑을 계산합니다.
+ */
+export function findDuplicateEquipCodes(equipments = []) {
+  const groups = new Map();
+  (equipments || []).forEach(eq => {
+    if (!eq || !eq.id) return;
+    const parsed = parseEquipmentCode(eq.id);
+    const key = parsed ? parsed.canonicalKey : getDisplayEquipCode(eq.id).toUpperCase();
+    const coreTag = parsed ? parsed.coreTag : getDisplayEquipCode(eq.id);
+    if (!groups.has(key)) {
+      groups.set(key, {
+        canonicalKey: key,
+        coreTag,
+        cat: parsed ? parsed.cat : (eq.cat || ''),
+        seq: parsed ? parsed.seq : 0,
+        items: []
+      });
+    }
+    groups.get(key).items.push(eq);
+  });
+
+  const dupByEquipId = new Map();
+  const dupGroups = [];
+  let dupEquipCount = 0;
+
+  groups.forEach(g => {
+    if (g.items.length < 2) return;
+    dupGroups.push(g);
+    dupEquipCount += g.items.length;
+    g.items.forEach(eq => {
+      dupByEquipId.set(eq.id, {
+        coreTag: g.coreTag,
+        canonicalKey: g.canonicalKey,
+        count: g.items.length,
+        peers: g.items.filter(other => other.id !== eq.id)
+      });
+    });
+  });
+
+  return {
+    dupByEquipId,
+    dupGroups,
+    dupEquipCount,
+    hasDuplicates: dupGroups.length > 0
+  };
+}
+
+/**
+ * 중복 장비를 삭제하거나 번호를 변경한 뒤, 남아있는 #2/#3 내부 구분자 중
+ * 기본 장비번호가 비어 있게 된 항목을 깔끔한 기본번호(예: 본관-B1-CRAC-01)로 자동 복구합니다.
+ */
+export function healDuplicateSuffixIds(db) {
+  const idMap = new Map();
+  const equips = Array.isArray(db && db.equipments) ? db.equipments : [];
+  if (!equips.length) return idMap;
+
+  const liveIds = new Set(equips.map(e => String(e.id || '').trim()));
+  equips.forEach(eq => {
+    const parsed = parseEquipmentCode(eq.id);
+    if (!parsed || !parsed.dupSuffix) return;
+    const cleanId = parsed.displayId;
+    if (!liveIds.has(cleanId)) {
+      const oldId = eq.id;
+      liveIds.delete(oldId);
+      liveIds.add(cleanId);
+      eq.id = cleanId;
+      idMap.set(oldId, cleanId);
+    }
+  });
+
+  if (idMap.size > 0) {
+    (db.drawings || []).forEach(drw => {
+      (drw.pins || []).forEach(pin => {
+        if (pin && pin.equipId && idMap.has(pin.equipId)) {
+          pin.equipId = idMap.get(pin.equipId);
+        }
+      });
+    });
+  }
+  return idMap;
+}
+
+/**
+ * 기존 장비의 건물·층·분류·순번(01, 02, 03 등) 변경에 맞춰 장비번호와 도면 핀 참조를 안전하게 갱신합니다.
+ * - 원하는 순번이 다른 장비와 겹쳐도 수동 정리 용도로 허용하며, 겹침 정보를 반환합니다.
+ */
+export function renameEquipmentWithCustomCode(db, equipId, { building, floor, cat, seq } = {}) {
+  const equips = Array.isArray(db && db.equipments) ? db.equipments : [];
+  const eq = equips.find(e => e.id === equipId);
+  if (!eq) {
+    return { changed: false, newId: equipId, displayId: getDisplayEquipCode(equipId), coreTag: extractCoreEquipTag(equipId), isDuplicate: false, conflicts: [], idMap: new Map() };
+  }
+
+  const targetBuilding = building !== undefined ? building : eq.building;
+  const targetFloor = floor !== undefined ? floor : eq.floor;
+  const targetCat = cat !== undefined ? cat : eq.cat;
+  const parsedOld = parseEquipmentCode(eq.id);
+  const targetSeq = (seq !== undefined && seq !== null && String(seq).trim() !== '')
+    ? Math.max(1, Math.floor(Number(seq) || 1))
+    : (parsedOld && parsedOld.cat === String(targetCat || '').toUpperCase() ? parsedOld.seq : getCategorySeqUsageMap(equips, targetCat, { excludeId: equipId }).nextSeq);
+
+  const built = buildEquipmentCodeWithSeq(equips, targetBuilding, targetFloor, targetCat, targetSeq, { excludeId: equipId });
+  const idMap = new Map();
+
+  if (built.id !== eq.id) {
+    const oldId = eq.id;
+    eq.id = built.id;
+    idMap.set(oldId, built.id);
+    (db.drawings || []).forEach(drw => {
+      (drw.pins || []).forEach(pin => {
+        if (pin && pin.equipId === oldId) {
+          pin.equipId = built.id;
+        }
+      });
+    });
+  }
+
+  // 기존 번호에서 빠져나오면서 남은 #2 장비가 기본번호를 되찾을 수 있으면 자동 정리
+  const healed = healDuplicateSuffixIds(db);
+  healed.forEach((v, k) => idMap.set(k, v));
+
+  return {
+    changed: idMap.has(equipId),
+    newId: eq.id,
+    displayId: built.displayId,
+    coreTag: built.coreTag,
+    seq: built.seq,
+    isDuplicate: built.isDuplicate,
+    conflicts: built.conflicts,
+    idMap
+  };
 }
 
 /**
@@ -501,10 +721,13 @@ export function bulkDeleteEquipments(db, targetIds) {
     removedPinCount += (before - drw.pins.length);
   });
 
+  const healedIdMap = healDuplicateSuffixIds(db);
+
   return {
     deletedCount: deletedIds.length,
     removedPinCount,
-    deletedIds
+    deletedIds,
+    healedIdMap
   };
 }
 
@@ -664,7 +887,11 @@ export function mergeEquipments(db, {
       Object.entries(oSpec.rows).forEach(([idx, r]) => {
         if (!r || !String(r.val || '').trim()) return;
         if (!pSpec.rows[idx] || !String(pSpec.rows[idx].val || '').trim()) {
-          pSpec.rows[idx] = { val: r.val, note: r.note || '' };
+          pSpec.rows[idx] = {
+            val: r.val,
+            ...(r.unit ? { unit: r.unit } : {}),
+            note: r.note || ''
+          };
         }
       });
       Object.entries(oSpec.checks).forEach(([k, arr]) => {
@@ -849,6 +1076,7 @@ export function mergeEquipments(db, {
 
   // 8) 통합 완료된 나머지 장비 제거
   db.equipments = (db.equipments || []).filter(e => !otherIdSet.has(e.id));
+  const healedIdMap = healDuplicateSuffixIds(db);
 
   return {
     primary,
@@ -856,6 +1084,7 @@ export function mergeEquipments(db, {
     removedCount: others.length,
     relinkedPinCount,
     mergedLogCount,
-    mergedPhotoCount
+    mergedPhotoCount,
+    healedIdMap
   };
 }

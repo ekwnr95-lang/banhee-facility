@@ -1,4 +1,5 @@
 import { CAT_LABEL } from './constants.js';
+import { FORM1_TEMPLATES, getForm1Template } from './inventory-templates.js';
 
 const NAMEPLATE_SCHEMA = {
   type: 'object',
@@ -24,13 +25,13 @@ const NAMEPLATE_SCHEMA = {
     maxPress: { type: 'string', description: '최고사용압력 또는 설계압력 (예: 0.7 MPa, 없으면 빈 문자열)' },
     specValues: {
       type: 'array',
-      description: '명판에 표기된 세부 설계값·정격 항목 (현황표 [별지 제1호서식] 설계값 행에 자동 기입용)',
+      description: '명판에 표기된 세부 설계값·정격 항목 (현황표 [별지 제1호서식] 설계값 행에 자동 기입용). 이미 상단 필드(maker/model/refrigerant/humidType/startType/airCtrl/ctrlType/mfgDate)에 넣은 값이나 제조번호(S/N)·중량·인증번호는 중복 넣지 마세요.',
       items: {
         type: 'object',
         properties: {
-          label: { type: 'string', description: '항목명 (예: 토출량, 양정, 회전수, 출력, 풍량, 정압, 모터 전압, 모터 전류, 냉매 종류, 냉수 입출구온도, 전열면적, 소음 등)' },
-          value: { type: 'string', description: '명판에 적힌 수치/값 (단위 제외 또는 간결 표기)' },
-          unit: { type: 'string', description: '단위 (예: kW, rpm, LPM, ㎥/h, m, MPa, ℃, V, A, dB)' }
+          label: { type: 'string', description: '법정 현황표 [별지 제1호서식] 공식 항목명 (예: 법적 냉동톤, 냉방 능력, 난방 능력, 가습 능력, 압축기동력 / 전류, 송풍기 소요동력 / 전류, 최고사용압력 고압, 최고사용압력 저압, 내압시험압력 고압, 내압시험압력 저압, 실내기 풍량 / 동력, 양 정, 유 량, 동 력, 회전수, 전 압, 정격전류(3상), 정 압, 송풍기 동력 등)' },
+          value: { type: 'string', description: '순수 수치만 입력 (절대 단위를 붙이지 마세요. 예: "10", "35.5", "12 / 7", "7.5 / 14.2")' },
+          unit: { type: 'string', description: '명판에 표기된 단위 그대로 입력 (예: RT, USRT, kW, kcal/h, kW / A, rpm, LPM, ㎥/h, CMH, M, Pa, kPa, MPa, bar, kgf/cm², ℃, V, A, kg/h, dB)' }
         },
         required: ['label', 'value']
       }
@@ -285,16 +286,50 @@ async function callGeminiStructured({ apiKey, model = 'gemini-helium', prompt, d
   }
 }
 
-export async function analyzeNameplateWithGemini({ apiKey, model = 'gemini-helium', dataUrl }) {
+function formatTemplateSpecGuide(code) {
+  const tpl = FORM1_TEMPLATES[code] || getForm1Template(code);
+  if (!tpl || !Array.isArray(tpl.specRows) || !tpl.specRows.length) return '';
+  const items = tpl.specRows.map(r => {
+    const name = r.grp ? `${r.grp} ${r.label}` : r.label;
+    return `${name}(${r.unit || '-'})`;
+  });
+  return `${code}[${tpl.title}]: ${items.join(', ')}`;
+}
+
+export function buildNameplateForm1PromptGuide(catHint = '') {
+  const coreCodes = ['CRAC', 'PAC', 'CHL', 'CHL_AIR', 'CHL_ABS', 'CHL_CH', 'AHU', 'FAN', 'FCU', 'HPM', 'BOI', 'HX', 'CT', 'EXP', 'FLT'];
+  const lines = [];
+  if (catHint && CAT_LABEL[catHint]) {
+    const hintTpl = getForm1Template(catHint);
+    const topNames = (hintTpl.topFields || []).map(f => f.label).join(', ');
+    lines.push(`[사용자 사전선택 설비 힌트: ${catHint}(${CAT_LABEL[catHint]}) — 단, 명판 내용이 다른 설비이면 반드시 명판 실제 설비의 cat 코드를 선택하세요.]`);
+    if (topNames) lines.push(`- 힌트 설비 상단항목: ${topNames}`);
+    const hintSpec = formatTemplateSpecGuide(catHint);
+    if (hintSpec) lines.push(`- 힌트 설비 설계값 공식 항목: ${hintSpec}`);
+  }
+  lines.push('[주요 설비별 법정 현황표([별지 제1호서식]) 공식 설계값 항목명 목록]');
+  coreCodes.forEach(code => {
+    const line = formatTemplateSpecGuide(code);
+    if (line) lines.push(`- ${line}`);
+  });
+  return lines.join('\n');
+}
+
+export async function analyzeNameplateWithGemini({ apiKey, model = 'gemini-helium', dataUrl, catHint = '' }) {
   const catListText = Object.entries(CAT_LABEL).map(([k, v]) => `${k}(${v})`).join(', ');
+  const form1Guide = buildNameplateForm1PromptGuide(catHint);
   const prompt = [
     '당신은 대한민국 「기계설비 유지관리기준」 [별지 제1호서식] 현황표 작성에 정통한 설비 명판 판독 전문가입니다.',
     '첨부된 기계설비 명판 사진에서 읽을 수 있는 실제 텍스트와 정격 수치만 정확하게 추출해 JSON으로 반환하세요.',
-    'airCtrl(풍량제어방식: 정풍량/회전수 제어/인버터), ctrlType(펌프 용량제어방식: 대수 제어/회전수 제어), formType(형식), startType(기동방식), refrigerant(냉매), humidType(가습방식), maxPress(최고사용압력)도 명판에 표기되어 있으면 반드시 채워주세요.',
-    'specValues 배열에는 현황표 설계값 표에 바로 넣을 수 있도록 명판의 모든 정격 수치(출력/동력, 회전수 rpm, 토출량/유량, 양정, 풍량, 정압, 전압, 전류, 냉매 종류, 최고사용압력, 입출구온도/압력, 전열면적, 소음 등)를 항목별로 빠짐없이 담아주세요.',
-    '명판에서 확인되지 않거나 흐려서 판독 불가능한 항목은 절대 추측해 지어내지 말고 빈 문자열("")로 두세요.',
+    '【핵심 작성 규칙 — 반드시 준수】',
+    '1) specValues[].label은 반드시 아래 [법정 현황표 공식 설계값 항목명 목록]에서 해당 설비(cat)에 있는 공식 항목명을 그대로 사용하세요. 명판 표기가 약간 달라도 공식 항목명으로 매칭합니다 (예: 명판의 "법정냉동톤" → label: "법적 냉동톤", "고압 최고사용압력" → label: "최고사용압력 고압", "저압 최고사용압력" → label: "최고사용압력 저압", "고압 내압시험압력" → label: "내압시험압력 고압", "저압 내압시험압력" → label: "내압시험압력 저압").',
+    '2) specValues[].value에는 순수 수치(또는 "/"로 구분된 입·출구/복합 수치 예: "12 / 7", "7.5 / 14.2")만 넣고 단위를 절대 함께 적지 마세요. 단위는 반드시 specValues[].unit에 명판 표기 단위 그대로(예: RT, USRT, kW, kcal/h, Pa, MPa, mmAq, CMH, ㎥/h, LPM, V, A, ℃ 등) 분리해 넣으세요. 명판 단위가 법정 기본 단위와 달라도(예: Pa vs MPa, kcal/h vs kW, USRT vs RT) 변환하지 말고 명판의 수치와 단위를 각각 value와 unit에 분리해 담으세요.',
+    '3) 상단 필드(maker, model, formType, airCtrl, ctrlType, startType, refrigerant, humidType, usage, maxPress, mfgDate)에 담은 정보와, 제조번호(S/N)·중량·외형치수·생산국·인증번호·주파수 같은 단순 참고 정보는 specValues에 중복 추가하지 말고 notes에 간략히 적으세요.',
+    '4) 공식 항목에 없는 추가 항목은 유지관리에 꼭 필요한 핵심 정격(예: 송풍기 정압·동력, 냉매 충진량 등)만 선별해 specValues에 넣고, 임의로 항목을 늘리지 마세요.',
+    '5) 명판에서 확인되지 않거나 흐려서 판독 불가능한 항목은 절대 추측해 지어내지 말고 빈 문자열("")로 두세요.',
+    form1Guide,
     `분류 코드(cat)는 다음 법정 분류 중 가장 적절한 하나를 선택하세요: ${catListText}.`
-  ].join(' ');
+  ].join('\n');
   return callGeminiStructured({ apiKey, model, prompt, dataUrl, schema: NAMEPLATE_SCHEMA, resolution: 'high', timeoutMs: 45000 });
 }
 
